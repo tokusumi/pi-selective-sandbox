@@ -10,6 +10,7 @@ export const macOSTestFiles = [
   "dist/test/macos-attempts.test.js",
   "dist/test/git-credentials.test.js",
   "dist/test/native-macos.test.js",
+  "dist/test/native-child-e2e.test.js",
   "dist/test/network-sandbox.test.js"
 ];
 
