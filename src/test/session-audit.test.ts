@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { waitForCommandProcess } from "../command-process.js";
 import { promisify } from "node:util";
 import test from "node:test";
 import { SessionManager, type CustomEntry, type ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -179,6 +182,36 @@ test("a thrown host runner error is recorded without its text and propagates unc
   assert.ok(events.some(e => e.event === "attempt.result" && e.execution === "host" && e.outcome === "error" && e.exitCode === undefined));
   assert.ok(events.some(e => e.event === "operation.end" && e.disposition === "host" && e.outcome === "error"));
   assert.ok(!JSON.stringify(rows).includes(secret));
+});
+
+test("an abort during output drain preserves the observed host exit in the audit", async () => {
+  const { rows, d } = fixture();
+  const controller = new AbortController();
+  const executor = new SelectiveSandboxExecutor({
+    diagnostics: d, signal: controller.signal,
+    resolveHostGrant: async () => ({ shellCommand: secret, cwd: "/approved", executionMode: "shell" }),
+    runner: {
+      runSandbox: async () => assert.fail("unexpected sandbox execution"),
+      runHost: async () => {
+        const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+        const pending = waitForCommandProcess(child as unknown as ChildProcess, {
+          signal: controller.signal, onStdout() {}, onStderr() {}, drainAfterExit: true
+        });
+        child.emit("exit", 7);
+        controller.abort();
+        child.emit("close", 7);
+        await pending;
+        return assert.fail("expected interruption");
+      }
+    },
+    policy: new CapabilityPolicy([], "ask")
+  });
+  await assert.rejects(executor.execute(secret, secret), /aborted/);
+  const events = rows.filter(row => row.customType === SESSION_AUDIT_TYPE).map(row => row.data as ApprovalDiagnosticEvent);
+  const attempt = events.find(e => e.event === "attempt.result");
+  assert.equal(attempt?.exitCode, 7);
+  assert.equal(attempt?.processOutcome, undefined);
+  assert.ok(events.some(e => e.event === "operation.end" && e.outcome === "error" && e.exitCode === undefined));
 });
 
 test("session projection does not coerce object IDs or access unrelated extra fields", () => {

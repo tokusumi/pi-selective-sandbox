@@ -12,7 +12,7 @@ const seen = new Set(), statuses = new Set(), uiRequests = new Set(), linkedCall
 const sessionType = "pi-selective-sandbox:approval-audit:v1", statusType = "pi-selective-sandbox:approval-audit-status:v1";
 const reasons = new Set(["proxy-allowlist", "proxy-address-guard", "proxy-host-invalid", "unix-socket", "raw-socket", "unknown"]);
 const families = new Set(["github", "github-actions", "go", "aws", "terraform", "other"]);
-const wideningReasons = new Set(["network-runtime-unsupported", "network-target-unavailable", "filesystem-read-unsupported", "filesystem-write-scope-unavailable", "no-additional-scope"]);
+const wideningReasons = new Set(["network-runtime-unsupported", "network-target-unavailable", "filesystem-read-unsupported", "filesystem-write-scope-unavailable", "no-additional-scope", "sandbox-retry-limit"]);
 const increment = (object, key) => { object[key] = (object[key] ?? 0) + 1; };
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/, token = /^[a-f0-9]{64}$/;
 const isUuid = value => typeof value === "string" && uuid.test(value);
@@ -74,10 +74,11 @@ for (const path of process.argv.slice(2)) {
     if (e.event === "bridge.response" && ["selected", "dismissed", "aborted", "timeout", "unavailable"].includes(e.outcome)) increment(counts.bridgeOutcomes, e.outcome);
     if (e.event === "attempt.denial" && ["first", "same", "new", "mixed"].includes(e.relation)) increment(counts.denialTargetRelations, e.relation);
     if (e.event === "attempt.result" && ["sandbox", "host"].includes(e.execution)) {
-      const failed = Number.isSafeInteger(e.exitCode) ? e.exitCode !== 0 : e.outcome === "error";
-      if (e.execution === "host" && failed) counts.hostFailures++;
-      if (Number.isSafeInteger(e.exitCode)) increment(counts.attemptResults, `${e.execution}/${failed ? "failure" : "success"}`);
-      else if (e.outcome === "error") increment(counts.attemptResults, `${e.execution}/error`);
+      const outcome = Number.isSafeInteger(e.exitCode) ? e.exitCode === 0 ? "success" : "failure"
+        : ["not-started", "unknown"].includes(e.processOutcome) ? e.processOutcome
+          : e.outcome === "error" ? "error" : undefined;
+      if (outcome) increment(counts.attemptResults, `${e.execution}/${outcome}`);
+      if (e.execution === "host" && outcome === "failure") counts.hostFailures++;
     }
     if (e.event === "operation.end" && ["sandbox", "host", "denied", "sandbox-unavailable"].includes(e.disposition)) {
       increment(counts.operationResults, `${e.disposition}/${Number.isSafeInteger(e.exitCode) ? e.exitCode === 0 ? "success" : "failure" : "error"}`);

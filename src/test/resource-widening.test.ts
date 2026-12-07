@@ -188,15 +188,16 @@ test("TUI Escape always denies without confirming or persisting a scope", () => 
 });
 
 
-test("an already aborted approval does not open UI or create a grant", async () => {
+for (const abortBeforePrompt of [true, false]) test(`approval cancellation ${abortBeforePrompt ? "before" : "during"} scope selection stops further UI and grants`, async () => {
   const { parent, target } = await paths();
-  const controller = new AbortController(); controller.abort();
+  const controller = new AbortController();
+  if (abortBeforePrompt) controller.abort();
   const grants = new SessionGrantStore();
   let prompts = 0;
   const answers = [parent, "This session", "Allow and retry"];
-  const provider = createApprovalProvider({ hasUI: true, signal: controller.signal, sessionManager: { getSessionId: () => "A" }, ui: { select: async () => { prompts++; return answers.shift(); } } }, grants);
+  const provider = createApprovalProvider({ hasUI: true, signal: controller.signal, sessionManager: { getSessionId: () => "A" }, ui: { select: async () => { prompts++; controller.abort(); return answers.shift(); } } }, grants);
   assert.equal(await provider.request(request(target)), "deny");
-  assert.equal(prompts, 0);
+  assert.equal(prompts, abortBeforePrompt ? 0 : 1);
   assert.deepEqual(grants.capabilities("A"), []);
 });
 

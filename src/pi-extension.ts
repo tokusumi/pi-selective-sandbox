@@ -1,4 +1,4 @@
-import { ApprovalDiagnostics, approvalSelect, auditEvent, createDiagnosticFileSink, lookupResult, lookupStart, sessionPersistence, type ApprovalAudit } from "./approval-diagnostics.js";
+import { ApprovalDiagnostics, approvalSelect, auditEvent, createDiagnosticFileSink, auditGrantLookup, sessionPersistence, type ApprovalAudit } from "./approval-diagnostics.js";
 import { createSessionAuditSink, withSessionAuditLink } from "./session-audit.js";
 import { realpath } from "node:fs/promises";
 import { Type } from "typebox";
@@ -8,7 +8,7 @@ import { debuglog } from "node:util";
 import { isBroadGitParent, requestEscalationApproval, type ApprovalProject } from "./escalation-approval.js";
 import { displayText, type EscalationUI } from "./widening-dialog.js";
 import { join } from "node:path";
-import { createBashTool, createLocalBashOperations, getAgentDir, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashTool, getAgentDir, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { redact_text } from "@spences10/pi-redact";
 import { createSkillAuthority } from "./skill-authority.js";
 import { AnthropicSandboxRuntime, SandboxInitializationFailure, sandboxInitializationError, withNetworkRestrictions } from "./runtime-adapter.js";
@@ -22,6 +22,7 @@ import { gitApprovalPaths, pathContains, resolveGitWritePaths, worktreeRemovalPa
 import { createBoundaryAwareEditTool, createBoundaryAwareWriteTool } from "./mutation-tools.js";
 import { SelectiveSandboxExecutor } from "./executor.js";
 import { createMacOSTestTool, isLocalMacOS } from "./macos-test-tool.js";
+import { runLocalCommand } from "./local-command-runner.js";
 import { runTracedSandbox } from "./strace-runner.js";
 import { CapabilityPolicy } from "./policy.js";
 import { ProjectGrantStore } from "./project-grants.js";
@@ -30,23 +31,59 @@ import { resolveProjectIdentityInfo } from "./project-identity.js";
 import { SessionGrantStore } from "./session-grants.js";
 import { SessionHostCommandGrantStore } from "./session-host-command-grants.js";
 import { DEFAULT_SANDBOX_SWITCHES, type SandboxSwitches } from "./session-switches.js";
-import type { ApprovalProvider, ApprovalRequest, ApprovalResponse, Capability, CommandResult, CommandRunner, ExecutionResult, SkillAuthority } from "./types.js";
+import type { ApprovalProvider, ApprovalRequest, ApprovalResponse, Capability, CommandIdentity, CommandResult, CommandRunner, ExecutionResult, SkillAuthority } from "./types.js";
 
 const debug = debuglog("pi-selective-sandbox");
 type ApprovalUI = EscalationUI;
 
-async function runCommand(local: BashOperations, command: string, cwd: string, options: Parameters<BashOperations["exec"]>[2]): Promise<CommandResult> {
-  const completed = await local.exec(command, cwd, {
-    ...options,
-    onData: chunk => options.onData(Buffer.from(redact_text(chunk.toString()).redacted))
-  });
-  return { exitCode: completed.exitCode ?? 1, stdout: "", stderr: "" };
+function redactBashStreams(options: Parameters<BashOperations["exec"]>[2]): Parameters<BashOperations["exec"]>[2] {
+  return { ...options, onData: chunk => options.onData(Buffer.from(redact_text(chunk.toString()).redacted)) };
+}
+
+async function runCommand(command: string, cwd: string, options: Parameters<BashOperations["exec"]>[2], approvedCwd?: string): Promise<CommandResult> {
+  const { exitCode } = await runLocalCommand(command, cwd, redactBashStreams(options), approvedCwd);
+  return { exitCode, stdout: "", stderr: "" };
 }
 
 export function minimalWriteRoots(capabilities: readonly Capability[]): Capability[] {
   const unique = [...new Map(capabilities.map(capability => [`${capability.kind}\0${capability.resource}`, capability])).values()];
   return unique.filter(capability => capability.kind !== "filesystem.write" || !unique.some(other =>
     other.kind === "filesystem.write" && other.resource !== capability.resource && pathContains(other.resource, capability.resource)));
+}
+
+async function prepareBashWriteScopes(
+  capabilities: readonly Capability[], command: string, cwd: string,
+  writePolicy: WritePolicy, gitWritePaths: GitWritePaths | undefined
+): Promise<Capability[] | undefined> {
+  const boundary = await MutationBoundary.create(cwd, writePolicy);
+  const targets = await Promise.all(capabilities.map(capability => boundary.resolve(capability.resource)));
+  if (targets.some(target => target.denied)) return undefined;
+  let canonical = capabilities.map((capability, index) => ({ ...capability, resource: targets[index].canonical }));
+  const removal = await worktreeRemovalParent(command, cwd);
+  if (removal && targets.some(target => pathContains(removal.target, target.canonical))) {
+    const removedTarget = await boundary.resolve(removal.target);
+    if (removedTarget.denied) return undefined;
+    if (!removedTarget.allowed) {
+      const parent = await boundary.resolve(removal.parent);
+      if (parent.denied) return undefined;
+      canonical = canonical.filter(capability => !pathContains(removal.target, capability.resource));
+      canonical.push({ kind: "filesystem.write", resource: parent.canonical });
+    }
+  }
+  // A linked worktree keeps its metadata across worktree and
+  // common Git directories. Bundle related roots into one
+  // explicit approval so Git staging and branch creation can
+  // complete on the approved retry.
+  const gitPathsToApprove = [...new Set(targets.flatMap(target => gitApprovalPaths(target.canonical, gitWritePaths)))];
+  if (gitPathsToApprove.length > 0) {
+    const metadataTargets = await Promise.all(gitPathsToApprove.map(path => boundary.resolve(path)));
+    if (metadataTargets.some(target => target.denied)) return undefined;
+    // A nested grant becomes a bind mount and can prevent Git
+    // from removing a worktree directory. Keep only the roots.
+    canonical = canonical.filter(capability => gitApprovalPaths(capability.resource, gitWritePaths).length === 0);
+    canonical.push(...gitPathsToApprove.map<Capability>(resource => ({ kind: "filesystem.write", resource })));
+  }
+  return minimalWriteRoots(canonical);
 }
 
 export function redactToolResult<T extends { content: readonly { type: string; text?: string }[]; structuredContent?: unknown }>(result: T): T {
@@ -57,6 +94,21 @@ export function redactToolResult<T extends { content: readonly { type: string; t
   return { ...result, ...redactedStructured, content: result.content.map(item =>
     item.type === "text" && typeof item.text === "string" ? { ...item, text: redact_text(item.text).redacted } : item
   ) } as T;
+}
+
+async function executeRedactedBash(
+  tool: ReturnType<typeof createBashTool>,
+  ...[id, params, signal, onUpdate]: Parameters<typeof tool.execute>
+) {
+  try {
+    return redactToolResult(await tool.execute(id, params, signal,
+      onUpdate ? update => onUpdate(redactToolResult(update)) : undefined));
+  } catch (error) {
+    // Pi's interruption errors include assembled partial output. A credential
+    // can span chunks, so redact the message before returning it to the caller.
+    if (error instanceof Error) throw new Error(redact_text(error.message).redacted);
+    throw error;
+  }
 }
 
 /** Shared stored-grant lookup; bash widening has its own scope/duration UI. */
@@ -76,8 +128,10 @@ export function createApprovalProvider(
       const broadParent = isBroadGitParent(request.capabilities, gitWritePaths);
       const projectEligible = request.projectGrantEligible === true && project !== undefined && !broadParent;
       const sessionId = request.sessionGrantEligible && !broadParent ? context.sessionManager?.getSessionId() : undefined;
-      if (lookupResult(audit, "resource", "project", request.capabilities.length > 0 && projectEligible ? await (lookupStart(audit, "resource", "project"), project.grants.covers(project.projectId, request.capabilities)) : undefined)) return "sandbox-allow-project";
-      if (lookupResult(audit, "resource", "session", request.capabilities.length > 0 && sessionId ? (lookupStart(audit, "resource", "session"), grants.covers(sessionId, request.capabilities)) : undefined)) return "sandbox-allow-session";
+      if (await auditGrantLookup(audit, "resource", "project", request.capabilities.length > 0 && projectEligible
+        ? () => project.grants.covers(project.projectId, request.capabilities) : undefined)) return "sandbox-allow-project";
+      if (await auditGrantLookup(audit, "resource", "session", request.capabilities.length > 0 && sessionId
+        ? () => grants.covers(sessionId, request.capabilities) : undefined)) return "sandbox-allow-session";
       if (!context.hasUI || !context.ui) { auditEvent(audit, { event: "provider.skip", outcome: "unavailable", reason: "headless" }); return "deny"; }
       const requested = request.capabilities.map(capability => capability.kind + ": " + displayText(capability.resource)).join("\n");
       const choices = ["Allow once", ...(sessionId ? ["Allow for session"] : []), ...(projectEligible ? ["Allow for project"] : []), "Deny"];
@@ -94,7 +148,7 @@ export function createApprovalProvider(
       if (context.signal?.aborted) return "deny";
       if (choice === "Allow once" || (choice === "Allow for session" && sessionId) || (choice === "Allow for project" && projectEligible)) auditEvent(audit, { event: "approval.selection", authority: "resource", duration: choice === "Allow once" ? "once" : choice === "Allow for session" ? "session" : "project", scopes: audit?.diagnostics.scopes(request.capabilities) });
       if (choice === "Allow for project" && projectEligible) {
-        try { await project.grants.grant(project.projectId, request.capabilities); auditEvent(audit, { event: "persist", authority: "resource", duration: "project", outcome: "success" }); return "sandbox-allow-project"; }
+        try { await project.grants.grant(project.projectId, request.capabilities, context.signal); auditEvent(audit, { event: "persist", authority: "resource", duration: "project", outcome: "success" }); return "sandbox-allow-project"; }
         catch { auditEvent(audit, { event: "persist", authority: "resource", duration: "project", outcome: "error" }); return "deny"; }
       }
       if (choice === "Allow for session" && sessionId) { sessionPersistence(audit, "resource", () => grants.grant(sessionId, request.capabilities)); return "sandbox-allow-session"; }
@@ -122,7 +176,6 @@ export function createApprovalProvider(
         authority: decision === "deny" ? undefined : authority, duration,
         scopes: typeof response === "string" ? undefined : diagnostics.scopes(response.capabilities) });
     }, () => {
-      if (audit.pendingLookup) diagnostics.emit(trace, { event: "lookup", ...audit.pendingLookup, outcome: "error" });
       diagnostics.emit(trace, { event: "provider.response", outcome: "error" });
     }).catch(() => {});
     return pending;
@@ -252,7 +305,9 @@ export default async function selectiveSandboxExtension(pi: ExtensionAPI, option
   };
   const approvalContext = (context: ApprovalUI & { cwd?: string }) => subagents.binding && !context.hasUI
     ? bridgeApprovalContext(context, subagents.binding.bridge, { diagnostics }) : context;
+  let bashShutdown = new AbortController();
   pi.on("session_start", async (_event, context) => {
+    if (bashShutdown.signal.aborted) bashShutdown = new AbortController();
     sessionAudit?.start();
     await ensureSetup(context);
     await subagents.start(context, loadedConfig, protectedRoot, { enabled, ...restrictions });
@@ -290,29 +345,27 @@ export default async function selectiveSandboxExtension(pi: ExtensionAPI, option
     await ensureSetup(context);
     return await subagents.readSwitches() ?? { enabled, ...restrictions };
   };
-  const enabledForOperation = async (switches: SandboxSwitches, context?: unknown) => {
-    if (!switches.enabled) return false;
-    if (process.platform === "darwin") await ensureRuntime();
-    if (monitorDisabled) {
-      if (!monitorWarningShown) { warnMonitorDisabled(context); monitorWarningShown = true; }
-      return false; // SDK fallback is local, never published to children or siblings.
-    }
-    return true;
+  const canUseSandbox = (context?: unknown) => {
+    if (!monitorDisabled) return true;
+    if (!monitorWarningShown) { warnMonitorDisabled(context); monitorWarningShown = true; }
+    return false; // SDK fallback is local, never published to children or siblings.
   };
-  const isEnabled = async (context?: unknown) => enabledForOperation(await operationSwitches(context), context);
+  const isEnabled = async (context?: unknown) => {
+    if (!(await operationSwitches(context)).enabled) return false;
+    if (process.platform === "darwin") await ensureRuntime();
+    return canUseSandbox(context);
+  };
   pi.on("session_shutdown", async () => {
     sessionAudit?.close(); // Late selector callbacks must not enter a replacement session.
+    bashShutdown.abort();
     try { await subagents.close(); } finally { await runtime?.dispose(); void diagnosticFile?.close(); }
   });
-  const localOperations = createLocalBashOperations();
-  const localBash = createBashTool(cwd, {
-    operations: { exec: (command, commandCwd, options) => runCommand(localOperations, command, commandCwd, options) }
-  });
+  const localBash = createBashTool(cwd);
   pi.registerTool({
     ...localBash,
     parameters: Type.Object({
       ...localBash.parameters.properties,
-      retryOnSandboxDenial: Type.Optional(Type.Boolean({ description: "Allow approval/retry after a correlated sandbox denial (default true). Set false when repeating the entire command is inappropriate. Saved approvals may be reused; the command may run again and repeat side effects." }))
+      retryOnSandboxDenial: Type.Optional(Type.Boolean({ description: "Allow approval/retry after a correlated sandbox denial (default true). Set false when repeating the entire command is inappropriate. The command may run again and repeat side effects. A matching saved Host Grant starts on the host independently of this flag." }))
     }),
     description: localBash.description + " Nonzero exits are not diagnosed as sandbox failures. Correlated denials can trigger approval by default; set retryOnSandboxDenial false to return without approval or replay. Approval may repeat the entire command.",
     promptGuidelines: [
@@ -320,27 +373,47 @@ export default async function selectiveSandboxExtension(pi: ExtensionAPI, option
       "Set bash retryOnSandboxDenial to false when repeating the whole command would be inappropriate, including normal pending states. Approval does not establish causality and a retry may repeat earlier side effects."
     ],
     async execute(id, params, signal, onUpdate, context) {
+      const operationSignal = signal ? AbortSignal.any([signal, bashShutdown.signal]) : bashShutdown.signal;
       const retryOnSandboxDenial = params.retryOnSandboxDenial === undefined || params.retryOnSandboxDenial === true;
       const operationRestrictions = await operationSwitches(context);
-      if (!await enabledForOperation(operationRestrictions, context)) {
-        const hostBash = createBashTool(cwd, { operations: { exec: (command, commandCwd, opts) => runCommand(localOperations, command, commandCwd, opts) } });
-        return redactToolResult(await hostBash.execute(id, params, signal, onUpdate));
+      if (!operationRestrictions.enabled) {
+        const hostBash = createBashTool(cwd, { operations: { exec: runCommand } });
+        return executeRedactedBash(hostBash, id, params, operationSignal, onUpdate);
       }
-      await ensureRuntime();
       let execution: ExecutionResult | undefined;
       const sandboxedBash = createBashTool(cwd, {
         operations: {
           async exec(command, commandCwd, options) {
+            const sessionId = context.sessionManager?.getSessionId();
+            let identity: Promise<CommandIdentity | undefined> | undefined;
+            const commandIdentity = () => identity ??= realpath(commandCwd)
+              .then(cwd => ({ shellCommand: command, cwd, executionMode: "shell" as const }), () => undefined);
             const runner: CommandRunner = {
               runSandbox: (wrapped, onTrace) => onTrace
-                ? runTracedSandbox(wrapped, commandCwd, { ...options, onData: chunk => options.onData(Buffer.from(redact_text(chunk.toString()).redacted)) }, onTrace)
-                : runCommand(localOperations, wrapped, commandCwd, options),
-              runHost: raw => runCommand(localOperations, raw, commandCwd, options)
+                ? runTracedSandbox(wrapped, commandCwd, redactBashStreams(options), onTrace)
+                : runCommand(wrapped, commandCwd, options),
+              runHost: (raw, approvedCwd) => runCommand(raw, commandCwd, options, approvedCwd)
             };
             const executor = new SelectiveSandboxExecutor({
-              runtime: runtime && withNetworkRestrictions(runtime, operationRestrictions),
+              signal: options.signal,
+              resolveHostGrant: async trace => {
+                const storedProject = project;
+                if (!storedProject?.hostGrants && !sessionId) return;
+                const command = await commandIdentity();
+                if (!command) return;
+                const audit = trace && diagnostics ? { trace, diagnostics } : undefined;
+                const projectHosts = storedProject?.hostGrants;
+                if (projectHosts && await auditGrantLookup(audit, "host", "project",
+                  () => projectHosts.covers(storedProject.projectId, command, storedProject.gitProjectId))) return command;
+                if (sessionId && await auditGrantLookup(audit, "host", "session", () => hostGrants.covers(sessionId, command))) return command;
+              },
+              prepareRuntime: async () => {
+                await ensureRuntime();
+                if (!canUseSandbox(context)) return "host";
+                return runtime && withNetworkRestrictions(runtime, operationRestrictions);
+              },
               cwd: commandCwd,
-              sandboxUnavailableMessage: sandboxUnavailableMessage ?? sandboxInitializationError,
+              sandboxUnavailableMessage: error => sandboxUnavailableMessage ?? sandboxInitializationError(error),
               runner,
               policy: new CapabilityPolicy([], "ask"),
               approvals: createApprovalProvider(approvalContext({ ...context, signal: options.signal }), grants, project, hostGrants, gitWritePaths, diagnostics),
@@ -349,46 +422,14 @@ export default async function selectiveSandboxExtension(pi: ExtensionAPI, option
               skills: skillAuthority,
               trustedHelpersAutoApprove: true,
               getSandboxCapabilities: async trace => {
-                const sessionId = context.sessionManager?.getSessionId();
                 const sessionCapabilities = sessionId ? grants.capabilities(sessionId) : [];
                 if (trace) diagnostics?.emit(trace, { event: "grant.load", authority: "resource", duration: "session", outcome: sessionId ? "success" : "skipped", scopes: diagnostics.scopes(sessionCapabilities) });
                 const projectCapabilities = project ? await project.grants.capabilities(project.projectId) : [];
                 if (trace) diagnostics?.emit(trace, { event: "grant.load", authority: "resource", duration: "project", outcome: project ? "success" : "skipped", scopes: diagnostics.scopes(projectCapabilities), project: project ? diagnostics.token("project", project.projectId) : undefined });
                 return [...sessionCapabilities, ...projectCapabilities];
               },
-              canonicalizeCapabilities: async capabilities => {
-                const boundary = await MutationBoundary.create(commandCwd, writePolicy);
-                const targets = await Promise.all(capabilities.map(capability => boundary.resolve(capability.resource)));
-                if (targets.some(target => target.denied)) return undefined;
-                let canonical = capabilities.map((capability, index) => ({ ...capability, resource: targets[index].canonical }));
-                const removal = await worktreeRemovalParent(command, commandCwd);
-                if (removal && targets.some(target => pathContains(removal.target, target.canonical))) {
-                  const removedTarget = await boundary.resolve(removal.target);
-                  if (removedTarget.denied) return undefined;
-                  if (!removedTarget.allowed) {
-                    const parent = await boundary.resolve(removal.parent);
-                    if (parent.denied) return undefined;
-                    canonical = canonical.filter(capability => !pathContains(removal.target, capability.resource));
-                    canonical.push({ kind: "filesystem.write", resource: parent.canonical });
-                  }
-                }
-                // A linked worktree keeps its metadata across worktree and
-                // common Git directories. Bundle related roots into one
-                // explicit approval so Git staging and branch creation can
-                // complete on the approved retry.
-                const gitPathsToApprove = [...new Set(targets.flatMap(target => gitApprovalPaths(target.canonical, gitWritePaths)))];
-                if (gitPathsToApprove.length > 0) {
-                  const metadataTargets = await Promise.all(gitPathsToApprove.map(path => boundary.resolve(path)));
-                  if (metadataTargets.some(target => target.denied)) return undefined;
-                  // A nested grant becomes a bind mount and can prevent Git
-                  // from removing a worktree directory. Keep only the roots.
-                  const other = canonical.filter(capability => gitApprovalPaths(capability.resource, gitWritePaths).length === 0);
-                  other.push(...gitPathsToApprove.map(resource => ({ kind: "filesystem.write" as const, resource })));
-                  return minimalWriteRoots(other);
-                }
-                return minimalWriteRoots(canonical);
-              },
-              commandIdentity: async shellCommand => { try { return { shellCommand, cwd: await realpath(commandCwd), executionMode: "shell" }; } catch { return undefined; } },
+              canonicalizeCapabilities: capabilities => prepareBashWriteScopes(capabilities, command, commandCwd, writePolicy, gitWritePaths),
+              commandIdentity,
               onStatus: marker => emitSandboxStatus(marker, options.onData),
               onDiagnostic: details => debug("%s", details),
               onDenialReport: report => emitSandboxStatus(report, options.onData),
@@ -401,23 +442,13 @@ export default async function selectiveSandboxExtension(pi: ExtensionAPI, option
           }
         }
       });
-      let output: Awaited<ReturnType<typeof sandboxedBash.execute>>;
-      try {
-        output = await sandboxedBash.execute(id, params, signal,
-          onUpdate ? update => onUpdate(redactToolResult(update)) : undefined);
-      } catch (error) {
-        // Pi assembles partial output into timeout/abort errors. A token may
-        // span chunks, so redact the complete message as well as each chunk.
-        // Do not retain an unredacted cause or stack in the outward error.
-        if (error instanceof Error) throw new Error(redact_text(error.message).redacted);
-        throw error;
-      }
+      const output = await executeRedactedBash(sandboxedBash, id, params, operationSignal, onUpdate);
       // Preserve Pi's output/error/structured exit data. Only closed observation
       // facts go in details; no new raw scope, message or command persistence.
-      return redactToolResult(execution ? { ...output, details: { ...output.details, selectiveSandbox: {
+      return execution ? { ...output, details: { ...output.details, selectiveSandbox: {
         disposition: execution.disposition, denialObserved: execution.violations.length > 0,
         retryNotRequested: execution.retryNotRequested === true
-      } } } : output);
+      } } } : output;
     }
   });
   const approvalProvider = (context: unknown, signal?: AbortSignal) => createApprovalProvider(approvalContext({ ...context as ApprovalUI & { cwd?: string }, signal }), grants, project, hostGrants, gitWritePaths, diagnostics);
@@ -427,9 +458,9 @@ export default async function selectiveSandboxExtension(pi: ExtensionAPI, option
   if (isLocalMacOS()) {
     pi.registerTool(createMacOSTestTool(async (id, commandCwd, command, signal, onUpdate) => {
       const hostTests = createBashTool(commandCwd, {
-        operations: { exec: (raw, hostCwd, opts) => runCommand(localOperations, raw, hostCwd, opts) }
+        operations: { exec: runCommand }
       });
-      return redactToolResult(await hostTests.execute(id, { command, timeout: 300 }, signal, onUpdate));
+      return executeRedactedBash(hostTests, id, { command, timeout: 300 }, signal, onUpdate);
     }));
   }
 }

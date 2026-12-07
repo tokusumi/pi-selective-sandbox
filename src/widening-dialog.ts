@@ -182,22 +182,9 @@ export function createWideningDialog(options: WideningDialogOptions, theme: Pick
 
 export async function showWideningDialog(context: EscalationUI, options: WideningDialogOptions): Promise<WideningChoice> {
   if (!context.hasUI || !context.ui || context.signal?.aborted) return { action: "deny" };
-  // Endpoint grants have no filesystem ancestors. Keep every resource fixed
-  // for network/mixed requests and select only duration and final action.
-  if (options.request.capabilities.some(capability => capability.kind === "network")) {
-    const selected = options.request.capabilities;
-    const available = options.durations(selected);
-    const chosen = await approvalSelect(context, "duration", "Permission duration\n\n" + wideningSummary(options, selected, "once"),
-      available.map(value => durationLabels[value]), { signal: context.signal });
-    const duration = available.find(value => durationLabels[value] === chosen);
-    if (!duration || context.signal?.aborted) return { action: "deny" };
-    const action = await approvalSelect(context, "action", wideningSummary(options, selected, duration),
-      ["Allow and retry", "Deny", "Run outside sandbox…"], { signal: context.signal });
-    if (context.signal?.aborted) return { action: "deny" };
-    if (action === "Allow and retry") return { action: "allow", capabilities: selected, duration };
-    return { action: action === "Run outside sandbox…" ? "host" : "deny" };
-  }
-  if (context.mode === "tui" && context.ui.custom) {
+  // Endpoint grants have no filesystem ancestors.
+  const fixedScopes = options.request.capabilities.some(capability => capability.kind === "network");
+  if (!fixedScopes && context.mode === "tui" && context.ui.custom) {
     const selectorId = context.approvalAudit ? randomUUID() : undefined;
     auditEvent(context.approvalAudit, { event: "selector.open", selectorId, stage: "custom", renderer: "local" });
     try {
@@ -225,8 +212,8 @@ export async function showWideningDialog(context: EscalationUI, options: Widenin
     } catch (error) { auditEvent(context.approvalAudit, { event: "selector.response", selectorId, stage: "custom", renderer: "local", outcome: "error" }); throw error; }
   }
   // RPC cannot render custom terminal components. Preserve the same three decisions with built-in selectors.
-  const selected: Capability[] = [];
-  for (const target of options.request.capabilities) {
+  const selected: Capability[] = fixedScopes ? [...options.request.capabilities] : [];
+  if (!fixedScopes) for (const target of options.request.capabilities) {
     if (selected.some(scope => pathContains(scope.resource, target.resource))) continue;
     const candidates = ancestorPaths(target.resource);
     const choice = await approvalSelect(context, "scope", `Allow write access in sandbox\n\nAllow access to\nInitial scope: ${displayText(target.resource)}`, candidates, { signal: context.signal });
@@ -234,7 +221,8 @@ export async function showWideningDialog(context: EscalationUI, options: Widenin
     selected.push({ kind: "filesystem.write", resource: choice });
   }
   const available = options.durations(selected);
-  const chosen = await approvalSelect(context, "duration", "Duration", available.map(value => durationLabels[value]), { signal: context.signal });
+  const durationTitle = fixedScopes ? "Permission duration\n\n" + wideningSummary(options, selected, "once") : "Duration";
+  const chosen = await approvalSelect(context, "duration", durationTitle, available.map(value => durationLabels[value]), { signal: context.signal });
   const duration = available.find(value => durationLabels[value] === chosen);
   if (!duration) return { action: "deny" };
   const action = await approvalSelect(context, "action", wideningSummary(options, selected, duration), ["Allow and retry", "Deny", "Run outside sandbox…"], { signal: context.signal });

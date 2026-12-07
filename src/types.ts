@@ -39,9 +39,19 @@ export type SandboxRuntime = {
   forgetCommand?(commandId: string): void | Promise<void>;
 };
 
+export const MAX_SANDBOX_RETRIES = 16;
+
+/** Runner failure with positive evidence that the process did not start. */
+export class CommandNotStarted extends Error {}
+
+/** An interruption can occur after the process exit was already observed. */
+export class CommandInterrupted extends Error {
+  constructor(message: string, readonly exitCode: number | null) { super(message); }
+}
+
 export type CommandRunner = {
   runSandbox(command: string, onTrace?: (chunk: Buffer) => void): Promise<CommandResult>;
-  runHost(command: string): Promise<CommandResult>;
+  runHost(command: string, approvedCwd?: string): Promise<CommandResult>;
 };
 
 export type SandboxApprovalRequest = {
@@ -59,7 +69,7 @@ export type SandboxApprovalRequest = {
 };
 
 /** Why a correlated denial cannot currently offer a sandbox resource retry. */
-export type WideningUnavailableReason = "filesystem-write-scope-unavailable" | "network-runtime-unsupported" | "network-target-unavailable" | "filesystem-read-unsupported" | "no-additional-scope";
+export type WideningUnavailableReason = "filesystem-write-scope-unavailable" | "network-runtime-unsupported" | "network-target-unavailable" | "filesystem-read-unsupported" | "no-additional-scope" | "sandbox-retry-limit";
 
 export type EscalationApprovalRequest = Omit<SandboxApprovalRequest, "kind"> & {
   kind: "escalation";

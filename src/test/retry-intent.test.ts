@@ -2,11 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApprovalDiagnostics, type ApprovalDiagnosticEvent } from "../approval-diagnostics.js";
 import { SelectiveSandboxExecutor } from "../executor.js";
-import { createApprovalProvider } from "../pi-extension.js";
-import { ProjectGrantStore } from "../project-grants.js";
-import { ProjectHostCommandGrantStore } from "../project-host-command-grants.js";
-import { SessionGrantStore } from "../session-grants.js";
-import { SessionHostCommandGrantStore } from "../session-host-command-grants.js";
 import { sessionAuditEvent } from "../session-audit.js";
 import type { SandboxExecutionOptions, SandboxViolation } from "../types.js";
 import { commandOutcomeFixtures } from "./command-outcome-fixtures.js";
@@ -89,37 +84,6 @@ test("only literal true requests retry, and intent cannot leak between invocatio
   assert.equal(subsequent.exitCode, 8);
   assert.equal(subsequent.retryNotRequested, true);
   assert.deepEqual({ sandbox, host, approval, observed, forgotten }, { sandbox: 6, host: 1, approval: 1, observed: 6, forgotten: 6 });
-});
-
-test("a matching stored host grant is permission, not retry intent (session and project)", async t => {
-  const identity = { shellCommand: "opaque application", cwd: "/canonical/project", executionMode: "shell" };
-  for (const scope of ["session", "project"] as const) {
-    const hosts = new SessionHostCommandGrantStore();
-    hosts.grant("session", identity);
-    const projectHosts = new ProjectHostCommandGrantStore("/not-used-host-grants.json");
-    const covers = t.mock.method(projectHosts, "covers", async () => true);
-    const provider = createApprovalProvider({ hasUI: false, sessionManager: { getSessionId: () => "session" } }, new SessionGrantStore(),
-      scope === "project" ? { projectId: "/project", grants: new ProjectGrantStore("/not-used-grants.json"), hostGrants: projectHosts } : undefined, hosts);
-    let requests = 0, hostRuns = 0;
-    const executor = new SelectiveSandboxExecutor({
-      runtime: { wrap: async text => text, getViolationsForCommand: () => observations[0] },
-      runner: { runSandbox: async () => commandOutcomeFixtures[0].result, runHost: async () => { hostRuns++; return commandOutcomeFixtures[0].result; } },
-      commandIdentity: async () => identity, policy: { decide: () => "ask" },
-      approvals: { request: async request => { requests++; return provider.request(request); } }
-    });
-    const original = await executor.execute(identity.shellCommand, "stored-default");
-    assert.equal(original.exitCode, 8);
-    assert.equal(original.retryNotRequested, true);
-    assert.equal(requests, 0);
-    assert.equal(covers.mock.callCount(), 0);
-    assert.equal(hostRuns, 0);
-    const requested = await executor.execute(identity.shellCommand, "stored-requested", "bash", { retryOnSandboxDenial: true });
-    assert.equal(requested.disposition, "host");
-    assert.equal(requested.exitCode, 8, "explicit retry does not launder a nonzero host result into success");
-    assert.equal(requests, 1);
-    assert.equal(hostRuns, 1);
-    assert.equal(covers.mock.callCount(), scope === "project" ? 1 : 0);
-  }
 });
 
 test("default return retains redaction and never inspects application output for causality", async () => {

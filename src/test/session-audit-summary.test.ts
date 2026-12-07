@@ -36,13 +36,16 @@ test("safe category counts and truncated status are summarized without echoing e
   const session = join(dir, "legacy.jsonl"), secret = "/private/raw-path/secret.example";
   const denial = event("attempt.denial", { network: [{ id: "opaque-hmac-secret", reason: "unix-socket", family: "aws", path: secret }] });
   const host = event("attempt.result", { sequence: 2, execution: "host", outcome: "error", exitCode: 7, command: secret });
+  const interrupted = ["not-started", "unknown", undefined].map((processOutcome, index) =>
+    event("attempt.result", { sequence: index + 3, execution: "host", outcome: "error", processOutcome }));
   const truncated = { type: "custom", customType: status, data: { version: 1, originId: ids[0], status: "truncated", path: secret } };
-  await writeFile(session, [JSON.stringify({ type: "message", message: { role: "user", content: "old" } }), JSON.stringify({ type: "custom", customType: audit, data: denial }), JSON.stringify({ type: "custom", customType: audit, data: host }), JSON.stringify(truncated)].join("\n"));
+  await writeFile(session, [JSON.stringify({ type: "message", message: { role: "user", content: "old" } }), JSON.stringify({ type: "custom", customType: audit, data: denial }), ...[host, ...interrupted].map(data => JSON.stringify({ type: "custom", customType: audit, data })), JSON.stringify(truncated)].join("\n"));
   const { stdout } = await run(process.execPath, ["scripts/summarize-approval-diagnostics.mjs", session]);
   const summary = JSON.parse(stdout);
   assert.equal(summary.sessionFilesWithAudit, 1);
   assert.equal(summary.sessionTruncated, 1);
   assert.equal(summary.hostFailures, 1);
+  assert.deepEqual(summary.attemptResults, { "host/failure": 1, "host/not-started": 1, "host/unknown": 1, "host/error": 1 });
   assert.equal(summary.networkReasons["unix-socket"], 1);
   assert.equal(summary.networkFamilies.aws, 1);
   assert.ok(!stdout.includes(secret));

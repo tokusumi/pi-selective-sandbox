@@ -1,6 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { publishProjectGrants, readProjectGrantFile } from "./project-grant-storage.js";
 import { capabilityKey } from "./capability-key.js";
 import type { Capability } from "./types.js";
 
@@ -15,7 +13,7 @@ function isCapability(value: unknown): value is StoredCapability {
     && typeof (value as StoredCapability).resource === "string" && (value as StoredCapability).resource.length > 0;
 }
 
-function emptyStore(): StoredGrants { return { version: 1, projects: {} }; }
+function emptyStore(): StoredGrants { return { version: 1, projects: Object.create(null) }; }
 
 function parseStore(input: string): StoredGrants {
   try {
@@ -23,7 +21,7 @@ function parseStore(input: string): StoredGrants {
     if (typeof parsed !== "object" || parsed === null || (parsed as { version?: unknown }).version !== 1
       || typeof (parsed as { projects?: unknown }).projects !== "object" || (parsed as { projects?: unknown }).projects === null
       || Array.isArray((parsed as { projects: unknown }).projects)) return emptyStore();
-    const projects: Record<string, StoredCapability[]> = {};
+    const projects: Record<string, StoredCapability[]> = Object.create(null);
     for (const [project, entries] of Object.entries((parsed as { projects: Record<string, unknown> }).projects)) {
       if (!Array.isArray(entries)) continue;
       const valid = entries.filter(isCapability).map(entry => ({ kind: entry.kind, resource: entry.resource }));
@@ -56,37 +54,25 @@ export class ProjectGrantStore {
     return (store.projects[projectId] ?? []).map(capability => ({ ...capability }));
   }
 
-  async grant(projectId: string, capabilities: readonly Capability[]): Promise<void> {
+  async grant(projectId: string, capabilities: readonly Capability[], signal?: AbortSignal): Promise<void> {
     if (capabilities.length === 0) return;
     // Merge the latest snapshot, not a previous lookup. Overlapping writers
     // remain last-writer-wins; atomic replacement is not transaction isolation.
-    const store = await this.readLatest();
+    const store = await this.readLatest(true);
     const current = store.projects[projectId] ?? [];
     const keys = new Set(current.map(capabilityKey));
     for (const capability of capabilities) {
-      if (!keys.has(capabilityKey(capability))) current.push({ kind: capability.kind, resource: capability.resource });
+      const key = capabilityKey(capability);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      current.push({ kind: capability.kind, resource: capability.resource });
     }
     store.projects[projectId] = current;
-    await this.writeAtomically(store);
+    await publishProjectGrants(this.storagePath, store, signal);
   }
 
-  private async readLatest(): Promise<StoredGrants> {
-    try { return parseStore(await readFile(this.storagePath, "utf8")); }
-    catch (error: unknown) {
-      if ((error as { code?: string }).code === "ENOENT") return emptyStore();
-      return emptyStore();
-    }
-  }
-
-  private async writeAtomically(store: StoredGrants): Promise<void> {
-    const directory = dirname(this.storagePath);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await chmod(directory, 0o700).catch(() => undefined);
-    const temporary = join(directory, "." + basename(this.storagePath) + "." + randomUUID() + ".tmp");
-    await writeFile(temporary, JSON.stringify(store, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-    try {
-      await chmod(temporary, 0o600).catch(() => undefined);
-      await rename(temporary, this.storagePath);
-    } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+  private async readLatest(forUpdate = false): Promise<StoredGrants> {
+    const content = await readProjectGrantFile(this.storagePath, forUpdate);
+    return content === undefined ? emptyStore() : parseStore(content);
   }
 }
