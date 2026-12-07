@@ -59,10 +59,61 @@ after building at the pinned revision.
 | SPEC §§11–12. OS enforcement and observation in the runtime adapter and observer. | `command-attribution` separates observation correlation from enforcement. `native-macos` and `network-sandbox` independently inspect fixture files or connection behavior with the real macOS runtime. Ubuntu CI exercises Linux SDK/observer paths. Linux IP isolation is outside the contract. |
 | SPEC §18. Required child binding, switch validation and approval transport. | `subagent-support` and `subagent-approval` cover required extension wiring and real bridge file exchange using simulated choices. `macos-attempts` adds real OS behavior under a child-shaped ID. There is no single fixture here that launches the production Pi child and independently verifies an OS-denied effect, the parent response, and the resulting retry. |
 | SPEC §§5, 15. Cancellation and results in the runner and executor. | `pi-extension` exercises real local shell timeout and abort with redacted partial output. Audit fixtures distinguish observed exit from unknown and confirmed non-start. They neither infer external effects from the audit nor exercise crash recovery as an implementation feature. |
+| SPEC §13. Trusted Skill helper direct-host authority. | `skill-authority` and `trusted-skill-extension` verify explicit user trust and actual Pi loading. Same-name project skills and discovery alone do not inherit authority. The executor fixture checks that only pure invocations of canonical helpers qualify. These are authority and launch-selection tests. |
+| SPEC §§2, 17–18. Global, network and socket switches and child propagation. | `network-switches` checks independent fields, per-call snapshots and unaffected native boundaries. `session-switches` checks cross-process publication and rejection of malformed, stale and unsafe records. `subagent-support` checks retained children and in-flight attempts. The real profile cases cover macOS network and socket behavior. Linux cases cover socket overrides and explicitly exclude IP isolation. |
+| SPEC §15. Sandbox initialization and wrapping failures. | `executor` checks absent or failed initialization and wrap rejection, including zero host runs. `network-switches` checks fail-closed Linux initialization when strace is missing. Runner timeout and abort are separately tested in `pi-extension`. The macOS monitor-disabled route has its own explicit tests and contract. |
+| SPEC §15. Explicit local macOS host-test authority. | `macos-test-tool` checks fresh exact-command and canonical-cwd approval on every invocation with a stub runner. Headless use, cancellation, invalid checkout and changed interpreter block launch. This tool is for interactive local macOS outside CI. A green CI suite verifies the fixture gate and the separately executed macOS conformance tests. |
 
-Treat the decision sites above as the inventory for before/after comparison.
-Further consolidation should state which site disappears and which boundary
-assertion still detects a contract violation.
+## Authority decision inventory
+
+**Baseline: 16 logical sites.** Count a policy gate once when it independently
+admits or rejects an operation, changes its execution authority, or selects
+which OS restriction applies. Count a gate even when it can only deny. Count
+the global switch consumer once across Bash and native mutation tools. Count
+network and socket consumers separately because either can change while the
+other stays fixed. Group lookups, UI steps, persistence checks and immediate
+revalidation under their owning gate unless they delegate to a different
+authority. Exclude audit, redaction, test scaffolding, and routine error and
+cancellation handling. This is a count of the public execution and approval
+flows covered by the map, including child coordination. It does not count
+individual allowlist entries, OS rules, Git path predicates, or internal
+branches in the vendored SDK.
+
+| ID | Decision | Pinned implementation anchor |
+| --- | --- | --- |
+| A01 | Owning session authorizes a switch update and publishes it before adopting it | [`changeSwitch`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/pi-extension.ts#L214) and [`publishSwitches`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/subagent-support.ts#L71) |
+| A02 | Global enforcement switch selects sandbox/native preflight or explicitly disabled execution | [`Bash execute`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/pi-extension.ts#L378) and [`boundaryAwareTool`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/mutation-tools.ts#L36) |
+| A03 | Network switch selects per-attempt network enforcement | [`withNetworkRestrictions`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/runtime-adapter.ts#L15) |
+| A04 | Socket switch selects per-attempt socket enforcement | [`withNetworkRestrictions`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/runtime-adapter.ts#L15) |
+| A05 | Parent integration authorizes a new child launch | [`tool_call handler`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/pi-extension.ts#L316) |
+| A06 | Child binding and owner record admit a child operation and its switch snapshot | [`readSwitches`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/subagent-support.ts#L66) and [`readSandboxSwitches`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/session-switches.ts#L18) |
+| A07 | Approval bridge accepts a selection only from the matching live request and parent | [`requestSelection`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/subagent-approval.ts#L159) |
+| A08 | Matching saved Session or Project Host Grant authorizes initial host launch | [`resolveHostGrant`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/pi-extension.ts#L399) and [`execute`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/executor.ts#L81) |
+| A09 | Trusted, active Skill helper authorizes direct host execution | [`findTrustedHelper`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/skills.ts#L59) and [`executor route`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/executor.ts#L88) |
+| A10 | Explicit macOS monitor-disabled compatibility path selects host or bypasses native preflight | [`canUseSandbox`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/pi-extension.ts#L348) |
+| A11 | Sandbox initialization and wrapping must succeed for sandbox execution | [`SelectiveSandboxExecutor.execute`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/executor.ts#L85) |
+| A12 | Correlated denial, retry intent and escalation policy admit the approval/retry path | [`SelectiveSandboxExecutor.execute`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/executor.ts#L127) |
+| A13 | Resource scope, duration, confirmation and required persistence authorize a widened sandbox retry | [`requestEscalationApproval`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/escalation-approval.ts#L64) |
+| A14 | Separate exact-command confirmation and scope authorize host replay | [`requestHostApproval`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/escalation-approval.ts#L109) |
+| A15 | Native boundary, exact saved Capability Grant or explicit approval permits a write/edit target | [`boundaryAwareTool`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/mutation-tools.ts#L29) and [`provider decide`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/pi-extension.ts#L123) |
+| A16 | Local macOS test tool admits a fixed checkout/runner command after fresh interactive approval | [`createMacOSTestTool`](https://github.com/tokusumi/pi-selective-sandbox/blob/d83dbf0caef5de35a2d48c302f6e444b2569ffb9/src/macos-test-tool.ts#L54) |
+
+The audit leaves the measured outcome at **16 → 16**. For a later PR, list IDs
+added, removed, or merged and cite each changed decision. If an unchanged
+decision moves, update its anchor without counting it twice.
+
+- **Intentional repeated checks.** A08 and A14 each lead to cwd revalidation at
+  launch. The earlier match or approval defines the authority and the later
+  check verifies the actual launch target. A13 validates the proposed scope in
+  the provider and the returned selection at the executor boundary. A16
+  revalidates checkout and interpreter identity across the human confirmation.
+- **Candidate duplicate.** Native and Bash call sites consume the same global
+  switch under A02. Count them once and keep both anchors. Shared mechanics can
+  be evaluated separately from authorization behavior.
+- **Equivalence unresolved.** Bash candidate coverage in A12 and selected-scope
+  validation in A13 accept different input sets. A15 uses exact-target grants
+  and cannot inherit Bash subtree semantics. No consolidation follows from
+  similar path predicates alone.
 
 ## Historical fixes and coverage lessons
 
