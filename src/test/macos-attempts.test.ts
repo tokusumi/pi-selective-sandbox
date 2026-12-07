@@ -17,13 +17,17 @@ const exec = promisify(execFile);
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const longId = `call_${"a".repeat(24)}|fc_${"b".repeat(64)}`;
 
-test("real macOS sequential file denials reach each approval UI for ordinary and child invocations", { skip: process.platform !== "darwin" }, async t => {
+test("real macOS sequential approvals preserve denials and repeat earlier file effects", { skip: process.platform !== "darwin" }, async t => {
   // Do not use tmpdir(): SDK default allows /tmp/claude, including descendants.
   const base = await realpath(await mkdtemp(join(process.cwd(), ".macos-attempt-")));
   const cwd = join(base, "workspace");
   await mkdir(cwd);
   const resources = ["first.txt", "second.txt", "third.txt"].map(name => join(base, name));
-  await Promise.all(resources.map(resource => writeFile(resource, "fixture")));
+  const initial = "fixture\n";
+  const marker = "appended\n";
+  const contents = () => Promise.all(resources.map(resource => readFile(resource, "utf8")));
+  const expectedContents = (completedRounds: number) => resources.map((_, index) =>
+    initial + marker.repeat(Math.max(0, completedRounds - index)));
   t.after(async () => { await AnthropicSandboxRuntime.reset(); await rm(base, { recursive: true, force: true }); });
   const runSandbox = async (command: string) => {
     try { return { ...await exec("/bin/bash", ["-c", command], { cwd, timeout: 15000 }), exitCode: 0 }; }
@@ -36,8 +40,9 @@ test("real macOS sequential file denials reach each approval UI for ordinary and
   // /usr/bin/python3 is an Xcode shim on hosted macOS runners. Its first
   // invocation can write unrelated NSIRD_xcodebuild temporary files. Use only
   // shell builtins so each attempt's first denied operation is a fixture file.
-  const command = `for target in ${resources.map(quote).join(" ")}; do : >> "$target" || exit $?; done; printf 'opened-all\\n'`;
+  const command = `for target in ${resources.map(quote).join(" ")}; do printf '%s\\n' appended >> "$target" || exit $?; done; printf 'opened-all\\n'`;
   for (const [index, id] of [longId, `subagent:reviewer:${longId}`].entries()) {
+    await Promise.all(resources.map(resource => writeFile(resource, initial)));
     const runtime = await AnthropicSandboxRuntime.initialize({ cwd, commandNamespace: `12345678-1234-1234-1234-123456789ab${index}`, writePolicy: { allow: [cwd], deny: [] }, allowedDomains: [] });
     let attempts = 0, rounds = 0;
     const markers: string[] = [];
@@ -48,6 +53,7 @@ test("real macOS sequential file denials reach each approval UI for ordinary and
         if (choices.includes(expected)) return expected;
         if (choices.includes("Once")) return "Once";
         assert.ok(choices.includes("Allow and retry"), `Unexpected approval after ${rounds} approvals: ${JSON.stringify({ expected, message, choices })}`);
+        assert.deepEqual(await contents(), expectedContents(rounds), `file effects before approval ${rounds + 1}`);
         rounds++;
         return "Allow and retry";
       } } }, new SessionGrantStore())
@@ -58,6 +64,7 @@ test("real macOS sequential file denials reach each approval UI for ordinary and
     assert.equal(result.disposition, "sandbox");
     assert.equal(attempts, 4);
     assert.equal(rounds, 3);
+    assert.deepEqual(await contents(), expectedContents(rounds), "file effects after the final retry");
     assert.equal(markers.filter(marker => marker.includes("approval-required")).length, 3);
     await runtime.dispose();
   }
