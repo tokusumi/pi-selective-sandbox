@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
 
-const base = await realpath(await mkdtemp(join(process.cwd(), ".pi-native-child-")));
+const base = process.argv[2];
+assert.ok(base, "the test runner must supply a fixture directory");
 const cwd = join(base, "workspace");
 const agentDir = join(base, "agent");
 const target = join(base, "outside.txt");
@@ -18,6 +19,7 @@ const quote = path => "'" + path.replaceAll("'", "'\\''") + "'";
 const command = `printf 'attempt\\n' >> ${quote(attempts)} && printf 'effect\\n' >> ${quote(target)}`;
 const errors = [];
 const outputs = new Map();
+const childSessionIds = new Map();
 let phase = owner;
 let session;
 let approvals = 0;
@@ -76,18 +78,21 @@ try {
     uiContext: {
       notify() {}, setToolsExpanded() {}, setWidget() {}, setStatus() {},
       async select(title, choices) {
-        assert.match(title, /child/i);
-        if (phase === sibling) {
-          assert.equal(await readFile(target, "utf8"), initial + "effect\n".repeat(2));
-          assert.equal(await readFile(attempts, "utf8"), "attempt\n".repeat(4));
-          denials++;
-          return undefined;
-        }
-        assert.equal(await readFile(target, "utf8"), initial);
-        assert.equal(await readFile(attempts, "utf8"), "attempt\n");
+        const sessionId = /^Child session: (.+)$/m.exec(title)?.[1];
+        assert.ok(sessionId, "expected an approval forwarded by the child bridge");
+        if (!childSessionIds.has(phase)) childSessionIds.set(phase, sessionId);
+        assert.equal(sessionId, childSessionIds.get(phase));
+        const isSibling = phase === sibling;
+        const expectedTarget = isSibling ? initial + "effect\n".repeat(2) : initial;
+        assert.equal(await readFile(target, "utf8"), expectedTarget);
+        assert.equal(await readFile(attempts, "utf8"), "attempt\n".repeat(isSibling ? 4 : 1));
         if (choices.includes(target)) return target;
-        if (choices.includes("This session")) return "This session";
-        assert.ok(choices.includes("Allow and retry"), JSON.stringify({ title, choices }));
+        if (choices.includes("This session")) return isSibling ? "Once" : "This session";
+        assert.ok(choices.includes("Allow and retry") && choices.includes("Deny"), JSON.stringify({ title, choices }));
+        if (isSibling) {
+          denials++;
+          return "Deny";
+        }
         approvals++;
         return "Allow and retry";
       }
@@ -102,6 +107,8 @@ try {
   assert.deepEqual(outputs.get(owner)?.map(result => result.isError === true), [false, false], JSON.stringify([...outputs]));
   assert.deepEqual(outputs.get(sibling)?.map(result => result.isError === true), [true], JSON.stringify([...outputs]));
   assert.equal(outputs.get(sibling)?.[0]?.details?.selectiveSandbox?.disposition, "denied");
+  assert.deepEqual(outputs.get(owner)?.map(result => result.details?.selectiveSandbox?.disposition), ["sandbox", "sandbox"]);
+  assert.equal(new Set(childSessionIds.values()).size, 2);
   assert.equal(approvals, 1);
   assert.equal(denials, 1);
   assert.equal(await readFile(target, "utf8"), initial + "effect\n".repeat(2));
@@ -116,6 +123,5 @@ try {
     session?.dispose();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-    await rm(base, { recursive: true, force: true });
   }
 }
