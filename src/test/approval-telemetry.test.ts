@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,40 +45,26 @@ for (const native of [false, true]) {
     assert.ok(!events.some(e => e.event === "selector.open" || e.event === "persist"));
     assert.deepEqual(grants.capabilities(secret), []);
   });
-  test(`${native ? "native" : "bash"} session hit bypasses UI and scopes stay opaque`, async () => {
-    const { events, diagnostics } = telemetry();
-    const grants = new SessionGrantStore(); grants.grant(secret, [cap]);
-    assert.equal(await provider(ui([], () => assert.fail("UI on grant hit")), diagnostics, grants).request(request(native)), "sandbox-allow-session");
-    assert.ok(events.some(e => e.event === "lookup" && e.authority === "resource" && e.duration === "session" && e.outcome === "hit"));
-    assert.ok(!events.some(e => e.event === "selector.open"));
-    assert.ok(!JSON.stringify(events).includes(secret));
-    assert.equal(events[0].tool, native ? "native" : "bash");
-  });
 }
-
-test("host stored grants are separate from resource grants and retain lookup order", async t => {
-  const root = await fixture(t), { events, diagnostics } = telemetry();
-  const resource = new ProjectGrantStore(join(root, "resource.json"));
-  const hosts = new ProjectHostCommandGrantStore(join(root, "host.json"));
-  const r = request() as EscalationApprovalRequest;
-  await hosts.grant(`/project/${secret}`, r.commandIdentity!);
-  const p = createApprovalProvider(ui([], () => assert.fail("UI on host hit")), new SessionGrantStore(), { projectId: `/project/${secret}`, grants: resource, hostGrants: hosts }, new SessionHostCommandGrantStore(), undefined, diagnostics);
-  assert.equal(await p.request(r), "host-allow-project");
-  assert.deepEqual(events.filter(e => e.event === "lookup").map(e => [e.authority, e.duration, e.outcome]), [["host", "project", "hit"]]);
-  assert.equal(events.at(-1)?.authority, "host");
+test("a native session hit bypasses UI and scopes stay opaque", async () => {
+  const { events, diagnostics } = telemetry();
+  const grants = new SessionGrantStore(); grants.grant(secret, [cap]);
+  assert.equal(await provider(ui([], () => assert.fail("UI on grant hit")), diagnostics, grants).request(request(true)), "sandbox-allow-session");
+  assert.ok(events.some(e => e.event === "lookup" && e.authority === "resource" && e.duration === "session" && e.outcome === "hit"));
+  assert.ok(!events.some(e => e.event === "selector.open"));
   assert.ok(!JSON.stringify(events).includes(secret));
 });
 
 for (const native of [false, true]) {
-  test(`${native ? "native" : "bash"} project persistence succeeds and the next request hits without UI`, async t => {
+  test(`${native ? "native" : "bash"} project persistence records a grant with the correct reuse boundary`, async t => {
     const root = await fixture(t), { events, diagnostics } = telemetry();
     const project = { projectId: `/project/${secret}`, grants: new ProjectGrantStore(join(root, "grants.json")) };
     const p = createApprovalProvider(ui(native ? ["Allow for project"] : ["This project", "Allow and retry"]), new SessionGrantStore(), project, undefined, undefined, diagnostics);
     await p.request(request(native));
-    assert.equal(await p.request(request(native)), "sandbox-allow-project");
+    assert.equal(await p.request(request(native)), native ? "sandbox-allow-project" : "deny");
     assert.ok(events.some(e => e.event === "persist" && e.duration === "project" && e.outcome === "success"));
-    assert.ok(events.some(e => e.event === "lookup" && e.duration === "project" && e.outcome === "hit"));
-    assert.equal(events.filter(e => e.event === "selector.open").length, native ? 1 : 2);
+    assert.equal(events.some(e => e.event === "lookup" && e.duration === "project" && e.outcome === "hit"), native);
+    assert.equal(events.filter(e => e.event === "selector.open").length, native ? 1 : 3);
     assert.ok(!JSON.stringify(events).includes(secret));
   });
 }
@@ -95,6 +84,41 @@ for (const authority of ["resource", "host"] as const) {
     assert.deepEqual(grants.capabilities(secret), []);
     assert.ok(!JSON.stringify(events).includes(secret));
   });
+}
+
+for (const authority of ["host", "resource"] as const) {
+  for (const phase of ["before", "after"] as const) {
+    test(`${authority}: cancellation ${phase} Project Grant publication stops retry`, async t => {
+      const root = await fixture(t);
+      const controller = new AbortController();
+      const resources = new ProjectGrantStore(join(root, "resource.json"));
+      const hosts = new ProjectHostCommandGrantStore(join(root, "host.json"));
+      const r = request() as EscalationApprovalRequest;
+      if (authority === "host") r.capabilities = [];
+      const chmod = fsPromises.chmod;
+      const rename = fs.renameSync;
+      const publicationStep = phase === "before"
+        ? t.mock.method(fsPromises, "chmod", async (...args: Parameters<typeof chmod>) => {
+          await chmod(...args);
+          if (String(args[0]).endsWith(".tmp")) controller.abort();
+        })
+        : t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+          rename(...args);
+          controller.abort();
+        });
+      syncBuiltinESMExports();
+      t.after(() => { publicationStep.mock.restore(); syncBuiltinESMExports(); });
+      const answers = authority === "host"
+        ? ["Run outside sandbox…", "This project", "Run on host"] : ["This project", "Allow and retry"];
+      const p = createApprovalProvider({ ...ui(answers), signal: controller.signal }, new SessionGrantStore(),
+        { projectId: root, grants: resources, hostGrants: hosts });
+      assert.equal(await p.request(r), "deny");
+      assert.equal(controller.signal.aborted, true);
+      const published = authority === "host" ? await hosts.covers(root, r.commandIdentity!) : await resources.covers(root, r.capabilities);
+      assert.equal(published, phase === "after");
+      assert.deepEqual(await readdir(root), phase === "before" ? [] : [`${authority}.json`]);
+    });
+  }
 }
 
 test("lookup errors retain their stage and propagate unchanged", async t => {

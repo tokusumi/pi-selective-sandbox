@@ -65,8 +65,7 @@ test("explicit Git project host approval reuses command/mode across worktree roo
   const reload = new ProjectHostCommandGrantStore(f.hosts.storagePath);
   for (const cwd of [f.main, f.a, f.b, alias]) {
     const info = await resolveProjectIdentityInfo(cwd); assert.ok(info);
-    const future = createApprovalProvider({ hasUI: false }, new SessionGrantStore(), { ...info, grants, hostGrants: reload });
-    assert.equal(await future.request(request(identity(await realpath(cwd)))), "host-allow-project");
+    assert.equal(await reload.covers(info.projectId, identity(await realpath(cwd)), info.gitProjectId), true);
   }
   for (const cwd of [clone, other, nestedRepo, outside, nested]) {
     const info = await resolveProjectIdentityInfo(cwd); assert.ok(info);
@@ -97,16 +96,15 @@ test("Project host approval retains canonical relative cwd in both the original 
   assert.equal(await provider.request(request(identity(await realpath(alias)))), "host-allow-project");
   assert.match(titles.at(-1)!, /Worktree-relative cwd: src/);
   assert.match(titles.at(-1)!, /does not approve every cwd or descendants/);
-  const future = createApprovalProvider({ hasUI: false }, new SessionGrantStore(), project);
   for (const cwd of [join(f.main, "src"), join(f.a, "src"), join(f.b, "src"), alias, join(f.b, "src", "..", "src")]) {
-    assert.equal(await future.request(request(identity(await realpath(cwd)))), "host-allow-project");
+    assert.equal(await f.hosts.covers(project.projectId, identity(await realpath(cwd)), project.gitProjectId), true);
   }
   for (const cwd of [f.a, f.b, join(f.a, "tests"), join(f.b, "tests"), join(f.a, "src", "child"), join(f.b, "src", "child")]) {
-    assert.equal(await future.request(request(identity(await realpath(cwd)))), "deny");
+    assert.equal(await f.hosts.covers(project.projectId, identity(await realpath(cwd)), project.gitProjectId), false);
     await assert.rejects(f.hosts.grantGitProject(project.projectId, identity(await realpath(cwd)), project.gitProjectId, "src"));
   }
   await rm(alias); await symlink(join(f.a, "tests"), alias);
-  assert.equal(await future.request(request(identity(await realpath(alias)))), "deny");
+  assert.equal(await f.hosts.covers(project.projectId, identity(await realpath(alias)), project.gitProjectId), false);
   assert.deepEqual((await f.hosts.commands(project.projectId)).map(entry => entry.cwdScope === "git-worktree-relative" ? entry.relativeCwd : undefined), ["src"]);
 });
 
@@ -247,12 +245,11 @@ test("registered bash reuses A/src approval in B/src, not A/tests or B/tests, an
   t.after(() => { for (const [key, value] of Object.entries(environment)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   } });
-  let sandboxExit = 19, denials = true;
   const order: string[] = [];
   t.mock.method(AnthropicSandboxRuntime, "initialize", async () => ({
     logMonitorEnabled: true, dispose: async () => {},
-    wrap: async () => { order.push("sandbox"); return `exit ${sandboxExit}`; },
-    getViolationsForCommand: () => denials ? [{ kind: "filesystem.read", resource: "/outside" }] : []
+    wrap: async () => { order.push("sandbox"); return "exit 19"; },
+    getViolationsForCommand: () => [{ kind: "filesystem.read", resource: "/outside" }]
   } as unknown as AnthropicSandboxRuntime));
   const helper = join(f.base, "fixed.sh"); await writeFile(helper, "printf '%s\\n' \"$PWD\" \"git-dir=$GIT_DIR\"\n");
   const command = `sh '${helper}'`;
@@ -276,10 +273,7 @@ test("registered bash reuses A/src approval in B/src, not A/tests or B/tests, an
   assert.ok((first.structuredContent as any).output.includes(cwdA));
   assert.equal(titles.length, 3);
   const b = await session(cwdB, false);
-  const defaultResult = await b();
-  assert.equal((defaultResult.details as any).selectiveSandbox.retryNotRequested, true);
-  assert.equal((defaultResult.structuredContent as any).exit_code, 19);
-  const second = await b(true);
+  const second = await b();
   assert.equal((second.details as any).selectiveSandbox.disposition, "host");
   assert.equal((second.structuredContent as any).exit_code, 0);
   assert.ok((second.structuredContent as any).output.includes(cwdB));
@@ -292,9 +286,5 @@ test("registered bash reuses A/src approval in B/src, not A/tests or B/tests, an
     assert.equal((denied.details as any).selectiveSandbox.disposition, "denied");
     assert.equal((denied.structuredContent as any).exit_code, 19);
   }
-  denials = false;
-  assert.equal(((await b(true)).details as any).selectiveSandbox.disposition, "sandbox");
-  sandboxExit = 0; denials = true;
-  assert.equal(((await b(true)).details as any).selectiveSandbox.disposition, "sandbox");
-  assert.equal(order.length, 7, "every invocation starts sandboxed, even with a reusable host grant");
+  assert.equal(order.length, 3, "only invocations without a matching grant start in the sandbox");
 });

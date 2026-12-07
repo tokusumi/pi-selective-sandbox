@@ -1,3 +1,5 @@
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -33,6 +35,30 @@ const fixtures = [
     }
   }
 ];
+
+test("a partial temporary write preserves the published grant file and cleans up", async t => {
+  const base = await mkdtemp(join(tmpdir(), "pi-grant-write-failure-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const path = join(base, "grants.json");
+  const store = new ProjectGrantStore(path);
+  await store.grant(project, [resource(1)]);
+  const actualOpen = fsPromises.open;
+  const open = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof actualOpen>) => {
+    const file = await actualOpen(...args);
+    const write = file.writeFile.bind(file);
+    t.mock.method(file, "writeFile", async () => {
+      await write("partial");
+      throw new Error("fixture write error");
+    });
+    return file;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { open.mock.restore(); syncBuiltinESMExports(); });
+
+  await assert.rejects(store.grant(project, [resource(2)]), /fixture write error/);
+  assert.deepEqual(await store.capabilities(project), [resource(1)]);
+  assert.deepEqual(await readdir(base), ["grants.json"]);
+});
 
 for (const fixture of fixtures) {
   test(`${fixture.name}: preloaded stores see additions, replacement, revocation and read failure recovery`, async t => {
@@ -88,6 +114,29 @@ for (const fixture of fixtures) {
     await writeFile(path, snapshot);
     assert.equal(await a.covers(1), true);
     assert.equal(await b.covers(2), true);
+  });
+
+  test(`${fixture.name}: an unreadable merge base preserves existing grants`, async t => {
+    const base = await mkdtemp(join(tmpdir(), "pi-grant-read-failure-"));
+    t.after(() => rm(base, { recursive: true, force: true }));
+    const path = join(base, "grants.json");
+    const store = fixture.create(path);
+    await store.grant(1);
+    const snapshot = await readFile(path, "utf8");
+    const read = fsPromises.readFile;
+    const failure = Object.assign(new Error("fixture read error"), { code: "EACCES" });
+    const mock = t.mock.method(fsPromises, "readFile", async (...args: Parameters<typeof read>) => {
+      if (args[0] === path) throw failure;
+      return read(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(await store.covers(1), false);
+      await assert.rejects(store.grant(2), error => error === failure);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(await readFile(path, "utf8"), snapshot);
+    assert.equal(await store.covers(1), true);
+    assert.equal(await store.covers(2), false);
   });
 
   test(`${fixture.name}: overlapping writers publish whole snapshots, never unapproved entries`, { timeout: 15_000 }, async t => {

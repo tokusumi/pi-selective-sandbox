@@ -1,4 +1,4 @@
-import { approvalSelect, auditEvent, lookupResult, lookupStart, sessionPersistence } from "./approval-diagnostics.js";
+import { approvalSelect, auditEvent, sessionPersistence } from "./approval-diagnostics.js";
 import { pathContains, type GitWritePaths } from "./git-write-paths.js";
 import { networkDenialReason } from "./network-diagnostics.js";
 import { collapseWriteScopes, validateWideningSelection } from "./resource-selection.js";
@@ -22,6 +22,7 @@ const unavailableMessages = {
   "network-runtime-unsupported": "This runtime does not support sandbox network widening.",
   "network-target-unavailable": "The network denial does not identify an approvable exact proxy host:port. Socket denials and DNS/private-address protection failures cannot be widened by inferring a destination from the command.",
   "filesystem-read-unsupported": "Sandbox filesystem-read widening is not supported.",
+  "sandbox-retry-limit": "This invocation reached the sandbox retry limit.",
   "no-additional-scope": "No additional supported sandbox resource scope is available; another resource retry would not add authority."
 } satisfies Record<WideningUnavailableReason, string>;
 
@@ -63,10 +64,7 @@ export function isBroadGitParent(capabilities: readonly Capability[], gitWritePa
 export async function requestEscalationApproval(context: EscalationUI, request: EscalationApprovalRequest, grants: SessionGrantStore, project: ApprovalProject | undefined, hostGrants: SessionHostCommandGrantStore, gitWritePaths?: GitWritePaths): Promise<ApprovalResponse> {
   if (context.signal?.aborted) return "deny";
   const sessionId = request.sessionGrantEligible ? context.sessionManager?.getSessionId() : undefined;
-  const hostCommand = request.commandIdentity;
   const audit = context.approvalAudit;
-  if (lookupResult(audit, "host", "project", hostCommand && project?.hostGrants ? await (lookupStart(audit, "host", "project"), project.hostGrants.covers(project.projectId, hostCommand, project.gitProjectId)) : undefined)) return "host-allow-project";
-  if (lookupResult(audit, "host", "session", hostCommand && sessionId ? (lookupStart(audit, "host", "session"), hostGrants.covers(sessionId, hostCommand)) : undefined)) return "host-allow-session";
   const durations = (capabilities: readonly Capability[]): ApprovalDuration[] => {
     const available: ApprovalDuration[] = ["once"];
     if (isBroadGitParent(capabilities, gitWritePaths)) return available;
@@ -74,9 +72,6 @@ export async function requestEscalationApproval(context: EscalationUI, request: 
     if (request.projectGrantEligible && project) available.push("project");
     return available;
   };
-  const eligible = durations(request.capabilities);
-  if (lookupResult(audit, "resource", "project", request.capabilities.length > 0 && eligible.includes("project") && project ? await (lookupStart(audit, "resource", "project"), project.grants.covers(project.projectId, request.capabilities)) : undefined)) return "sandbox-allow-project";
-  if (lookupResult(audit, "resource", "session", request.capabilities.length > 0 && eligible.includes("session") && sessionId ? (lookupStart(audit, "resource", "session"), grants.covers(sessionId, request.capabilities)) : undefined)) return "sandbox-allow-session";
   if (!context.hasUI || !context.ui) { auditEvent(audit, { event: "provider.skip", outcome: "unavailable", reason: "headless" }); return "deny"; }
   const options: WideningDialogOptions = {
     request, durations, projectId: project?.projectId,
@@ -102,9 +97,10 @@ export async function requestEscalationApproval(context: EscalationUI, request: 
   const decision: SandboxApprovalDecision = `sandbox-allow-${choice.duration}`;
   auditEvent(audit, { event: "approval.selection", authority: "resource", duration: choice.duration, scopes: audit?.diagnostics.scopes(capabilities) });
   if (choice.duration === "project" && project) {
-    try { await project.grants.grant(project.projectId, capabilities); auditEvent(audit, { event: "persist", authority: "resource", duration: "project", outcome: "success", scopes: audit?.diagnostics.scopes(capabilities) }); }
+    try { await project.grants.grant(project.projectId, capabilities, context.signal); auditEvent(audit, { event: "persist", authority: "resource", duration: "project", outcome: "success", scopes: audit?.diagnostics.scopes(capabilities) }); }
     catch { auditEvent(audit, { event: "persist", authority: "resource", duration: "project", outcome: "error" }); return "deny"; }
   }
+  if (context.signal?.aborted) return "deny";
   if (choice.duration === "session" && sessionId) sessionPersistence(audit, "resource", () => grants.grant(sessionId, capabilities));
   return { decision, capabilities };
 }
@@ -113,14 +109,15 @@ export async function requestEscalationApproval(context: EscalationUI, request: 
 async function requestHostApproval(context: EscalationUI, request: EscalationApprovalRequest, sessionId: string | undefined, project: ApprovalProject | undefined, hosts: SessionHostCommandGrantStore): Promise<ApprovalResponse> {
   if (!context.ui || context.signal?.aborted) return "deny";
   const command = request.commandIdentity;
+  const projectHosts = request.projectGrantEligible ? project?.hostGrants : undefined;
   const available: ApprovalDuration[] = ["once"];
   if (command && sessionId) available.push("session");
-  if (command && project?.hostGrants) available.push("project");
+  if (command && projectHosts && project) available.push("project");
   const chosen = await approvalSelect(context, "host-duration", "Run outside sandbox — duration", available.map(value => durationLabels[value]), { signal: context.signal });
   const duration = available.find(value => durationLabels[value] === chosen);
   if (!duration || context.signal?.aborted) return "deny";
-  const relativeCwd = duration === "project" && command && project?.hostGrants
-    ? await project.hostGrants.gitProjectCwd(project.projectId, command, project.gitProjectId) : undefined;
+  const relativeCwd = duration === "project" && command && projectHosts && project
+    ? await projectHosts.gitProjectCwd(project.projectId, command, project.gitProjectId) : undefined;
   const message = [
     "Run exact command outside sandbox", "WARNING: Sandbox protections will not apply to this execution.",
     "", "Command", displayText(request.command),
@@ -137,18 +134,20 @@ async function requestHostApproval(context: EscalationUI, request: EscalationApp
     ] : ["Cwd scope: this exact canonical working directory only.",
       ...(duration === "project" ? ["Git project/worktree-relative cwd could not be verified. This project approval will NOT be shared across working directories."] : [])]),
     "", "The entire command will run again and may repeat earlier side effects.",
+    ...(duration !== "once" ? ["Matching future invocations start directly on the host."] : []),
     "This approval is for the exact command and execution mode within the cwd scope above — not a resource permission, command prefix, or general shell permission."
   ].join("\n");
   if (await approvalSelect(context, "host-confirm", message, ["Run on host", "Deny"], { signal: context.signal }) !== "Run on host" || context.signal?.aborted) return "deny";
   auditEvent(context.approvalAudit, { event: "approval.selection", authority: "host", duration });
-  if (duration === "project" && command && project?.hostGrants) {
+  if (duration === "project" && command && projectHosts && project) {
     try {
-      if (relativeCwd !== undefined) await project.hostGrants.grantGitProject(project.projectId, command, project.gitProjectId, relativeCwd);
-      else await project.hostGrants.grant(project.projectId, command);
+      if (relativeCwd !== undefined) await projectHosts.grantGitProject(project.projectId, command, project.gitProjectId, relativeCwd, context.signal);
+      else await projectHosts.grant(project.projectId, command, context.signal);
       auditEvent(context.approvalAudit, { event: "persist", authority: "host", duration: "project", outcome: "success" });
     }
     catch { auditEvent(context.approvalAudit, { event: "persist", authority: "host", duration: "project", outcome: "error" }); return "deny"; }
   }
+  if (context.signal?.aborted) return "deny";
   if (duration === "session" && sessionId && command) sessionPersistence(context.approvalAudit, "host", () => hosts.grant(sessionId, command));
   return `host-allow-${duration}`;
 }

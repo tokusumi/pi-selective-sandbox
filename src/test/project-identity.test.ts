@@ -82,10 +82,9 @@ test("project capability approvals persist across worktrees without broadening r
 
   const identity = { shellCommand: "echo test", cwd: await realpath(one), executionMode: "shell" };
   await firstProject.hostGrants.grant(firstProject.projectId, identity);
-  const future = createApprovalProvider({ hasUI: false }, new SessionGrantStore(), await project(two));
-  const hostRequest: ApprovalRequest = { ...request, kind: "escalation", toolName: "bash", command: identity.shellCommand, capabilities: [], commandIdentity: identity, replayWarning: true };
-  assert.equal(await future.request(hostRequest), "host-allow-project");
-  assert.equal(await future.request({ ...hostRequest, commandIdentity: { ...identity, cwd: await realpath(two) } }), "deny");
+  const future = await project(two);
+  assert.equal(await future.hostGrants.covers(future.projectId, identity), true);
+  assert.equal(await future.hostGrants.covers(future.projectId, { ...identity, cwd: await realpath(two) }), false);
 });
 
 test("separate Git metadata is the Git-reported base identity shared with linked worktrees", async t => {

@@ -24,15 +24,6 @@ function fixtures(violations: readonly { kind: "filesystem.write"; resource: str
   return { calls, runtime, runner, approvals };
 }
 
-test("ordinary sandbox failure never requests approval", async () => {
-  const f = fixtures();
-  const executor = new SelectiveSandboxExecutor({ runtime: f.runtime, runner: f.runner, approvals: f.approvals, policy: new CapabilityPolicy([]) });
-  const output = await executor.execute("git status | cat", "call-1");
-  assert.equal(output.disposition, "sandbox");
-  assert.equal(f.calls.approvals, 0);
-  assert.equal(f.calls.elevated, 0);
-});
-
 for (const [command, exitCode] of [
   ["grep -q '__pi_approval_probe_no_match_81fb8a__' README.md", 1],
   ["false", 1], ["exit 2", 2], ["exit 126", 126], ["exit 127", 127], ["exit 130", 130]
@@ -51,7 +42,7 @@ for (const [command, exitCode] of [
     const markers: string[] = [];
     const executor = new SelectiveSandboxExecutor({ runtime: f.runtime, runner: f.runner, approvals: f.approvals,
       policy: new CapabilityPolicy([]), onStatus: marker => markers.push(marker) });
-    const output = await executor.execute(command, "ordinary-failure");
+    const output = await executor.execute(command, "ordinary-failure", "bash", { retryOnSandboxDenial: true });
     assert.deepEqual(output, { ...original, disposition: "sandbox", violations: [] });
     assert.equal(observed, 1, "no command or nonzero exit code bypasses violation observation");
     assert.equal(forgotten, true);
@@ -135,7 +126,7 @@ test("sandbox success is returned without entering escalation", async () => {
   const f = fixtures([{ kind: "filesystem.write", resource: "/reports/result.json" }]);
   f.runner.runSandbox = async () => { f.calls.sandbox++; return result(0, "done"); };
   const executor = new SelectiveSandboxExecutor({ runtime: f.runtime, runner: f.runner, approvals: f.approvals, policy: new CapabilityPolicy([]) });
-  const output = await executor.execute("git status", "call-success");
+  const output = await executor.execute("git status", "call-success", "bash", { retryOnSandboxDenial: true });
   assert.equal(output.disposition, "sandbox");
   assert.equal(f.calls.approvals, 0);
   assert.equal(f.calls.elevated, 0);
@@ -387,6 +378,32 @@ test("denying a later write stops before a third sandbox run", async () => {
   assert.equal(output.disposition, "denied");
   assert.equal(runs, 2);
   assert.deepEqual(offered, [["/first"], ["/second"]]);
+});
+
+test("the sandbox retry limit still requires separate confirmation for a host replay", async () => {
+  let runs = 0, hostRuns = 0, confirmations = 0;
+  const executor = new SelectiveSandboxExecutor({
+    runtime: { wrap: async command => command, getViolationsForCommand: () => [{ kind: "filesystem.write", resource: `/outside/${runs}` }] },
+    runner: {
+      runSandbox: async () => { runs++; return result(1); },
+      runHost: async () => { hostRuns++; return result(); }
+    },
+    policy: new CapabilityPolicy([]),
+    approvals: { request: async request => {
+      confirmations++;
+      if (confirmations <= 16) {
+        assert.equal(request.capabilities.length, 1);
+        return "sandbox-allow-once";
+      }
+      assert.deepEqual(request.capabilities, []);
+      assert.equal(request.kind, "escalation");
+      assert.deepEqual(request.wideningUnavailableReasons, ["sandbox-retry-limit"]);
+      return "host-allow-once";
+    } }
+  });
+  const output = await executor.execute("fixture", "sandbox-limit", "bash", { retryOnSandboxDenial: true });
+  assert.equal(output.disposition, "host");
+  assert.deepEqual({ runs, confirmations, hostRuns }, { runs: 17, confirmations: 17, hostRuns: 1 });
 });
 
 test("a repeat violation under the approved capability does not prompt again", async () => {

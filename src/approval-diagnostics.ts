@@ -1,3 +1,4 @@
+import { MAX_SANDBOX_RETRIES } from "./types.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, unlink, type FileHandle } from "node:fs/promises";
@@ -12,6 +13,7 @@ export type SelectorTrace = ApprovalTrace & { selectorId: string };
 export type DiagnosticFields = {
   event: "provider.start" | "provider.skip" | "provider.response" | "lookup.start" | "lookup" | "grant.load" | "coverage" | "approval.selection" | "persist" | "selector.dispatch" | "selector.open" | "selector.render" | "selector.response" | "bridge.response" | "attempt.denial" | "retry" | "attempt.result" | "operation.end";
   outcome?: "hit" | "miss" | "skipped" | "success" | "error" | "selected" | "dismissed" | "aborted" | "timeout" | "unavailable" | "deny" | "allow";
+  processOutcome?: "unknown" | "not-started";
   authority?: "resource" | "host";
   duration?: "once" | "session" | "project";
   renderer?: "local" | "parent" | "bridge";
@@ -37,7 +39,7 @@ export function selectorTrace(value: unknown): SelectorTrace | undefined {
   if (!value || typeof value !== "object") return undefined;
   const v = value as SelectorTrace;
   if (![v.operationId, v.requestId, v.originId, v.selectorId].every(id => typeof id === "string" && uuid.test(id))
-    || !Number.isSafeInteger(v.attempt) || v.attempt < 0 || v.attempt > 16
+    || !Number.isSafeInteger(v.attempt) || v.attempt < 0 || v.attempt > MAX_SANDBOX_RETRIES
     || !["parent", "child"].includes(v.actor) || !["bash", "native"].includes(v.tool)) return undefined;
   // Copy only known fields, never transport extras.
   return { operationId: v.operationId, requestId: v.requestId, originId: v.originId, selectorId: v.selectorId, attempt: v.attempt, actor: v.actor, tool: v.tool,
@@ -52,7 +54,7 @@ export class ApprovalDiagnostics {
   constructor(private readonly sink: DiagnosticSink) {}
   trace(request: ApprovalRequest, actor: ApprovalTrace["actor"] = "parent"): ApprovalTrace {
     const correlation = request.diagnosticContext;
-    const valid = correlation && uuid.test(correlation.operationId) && Number.isSafeInteger(correlation.attempt) && correlation.attempt >= 0 && correlation.attempt <= 16;
+    const valid = correlation && uuid.test(correlation.operationId) && Number.isSafeInteger(correlation.attempt) && correlation.attempt >= 0 && correlation.attempt <= MAX_SANDBOX_RETRIES;
     return { originId: this.originId, requestId: valid && correlation.requestId && uuid.test(correlation.requestId) ? correlation.requestId : randomUUID(), operationId: valid ? correlation.operationId : randomUUID(),
       attempt: valid ? correlation.attempt : 0, actor, tool: request.kind === "escalation" ? "bash" : "native", callId: this.token("call", request.toolCallId) };
   }
@@ -71,19 +73,26 @@ export class ApprovalDiagnostics {
   }
 }
 
-export type ApprovalAudit = { diagnostics: ApprovalDiagnostics; trace: ApprovalTrace; pendingLookup?: { authority: "resource" | "host"; duration: "session" | "project" } };
+export type ApprovalAudit = { diagnostics: ApprovalDiagnostics; trace: ApprovalTrace };
 export function auditEvent(audit: ApprovalAudit | undefined, fields: DiagnosticFields): void { audit?.diagnostics.emit(audit.trace, fields); }
 
-export function lookupStart(audit: ApprovalAudit | undefined, authority: "resource" | "host", duration: "session" | "project"): void {
-  if (audit) audit.pendingLookup = { authority, duration };
+export async function auditGrantLookup(
+  audit: ApprovalAudit | undefined, authority: "resource" | "host", duration: "session" | "project",
+  lookup?: () => boolean | Promise<boolean>
+): Promise<boolean> {
+  if (!lookup) {
+    auditEvent(audit, { event: "lookup", authority, duration, outcome: "skipped" });
+    return false;
+  }
   auditEvent(audit, { event: "lookup.start", authority, duration });
-}
-
-/** Record an already performed lookup without turning synchronous session operations into promises. */
-export function lookupResult(audit: ApprovalAudit | undefined, authority: "resource" | "host", duration: "session" | "project", hit: boolean | undefined): boolean {
-  if (audit) audit.pendingLookup = undefined;
-  auditEvent(audit, { event: "lookup", authority, duration, outcome: hit === undefined ? "skipped" : hit ? "hit" : "miss" });
-  return hit === true;
+  try {
+    const hit = await lookup();
+    auditEvent(audit, { event: "lookup", authority, duration, outcome: hit ? "hit" : "miss" });
+    return hit;
+  } catch (error) {
+    auditEvent(audit, { event: "lookup", authority, duration, outcome: "error" });
+    throw error;
+  }
 }
 
 /** Session storage stays synchronous, including its original exception behavior. */
@@ -93,22 +102,23 @@ export function sessionPersistence(audit: ApprovalAudit | undefined, authority: 
   auditEvent(audit, { event: "persist", authority, duration: "session", outcome: "success" });
 }
 
-/** Preserve the selector's values and cancellation semantics; never record its text or choices. */
-export function approvalSelect(context: EscalationUI, stage: DiagnosticFields["stage"], title: string, choices: string[], options?: { signal?: AbortSignal }): Promise<string | undefined> {
+/** Ignore late selections after cancellation and keep selector text out of diagnostics. */
+export async function approvalSelect(context: EscalationUI, stage: DiagnosticFields["stage"], title: string, choices: string[], options?: { signal?: AbortSignal }): Promise<string | undefined> {
+  if (options?.signal?.aborted) return;
   const audit = context.approvalAudit;
-  if (!audit) return context.ui!.select(title, choices, options);
-  const selectorId = randomUUID();
+  const selectorId = audit ? randomUUID() : undefined;
   const fields = { selectorId, stage, renderer: context.diagnosticBridge ? "bridge" as const : "local" as const };
   auditEvent(audit, { event: context.diagnosticBridge ? "selector.dispatch" : "selector.open", ...fields });
   try {
-    const pending = context.ui!.select(title, choices, context.diagnosticBridge
+    const selection = await context.ui!.select(title, choices, audit && selectorId && context.diagnosticBridge
       ? { ...options, diagnostic: { ...audit.trace, selectorId } } : options);
-    // Observe the original promise; do not put another awaited promise in the approval path.
-    void pending.then(selected => {
-      auditEvent(audit, { event: "selector.response", ...fields, outcome: options?.signal?.aborted ? "aborted" : selected === undefined ? "dismissed" : "selected" });
-    }, () => { auditEvent(audit, { event: "selector.response", ...fields, outcome: "error" }); }).catch(() => {});
-    return pending;
-  } catch (error) { auditEvent(audit, { event: "selector.response", ...fields, outcome: "error" }); throw error; }
+    const aborted = options?.signal?.aborted;
+    auditEvent(audit, { event: "selector.response", ...fields, outcome: aborted ? "aborted" : selection === undefined ? "dismissed" : "selected" });
+    return aborted ? undefined : selection;
+  } catch (error) {
+    auditEvent(audit, { event: "selector.response", ...fields, outcome: "error" });
+    throw error;
+  }
 }
 
 /** Bounded, best-effort opt-in storage. One exclusive file per extension instance; no shared append. */

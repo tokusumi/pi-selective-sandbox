@@ -210,8 +210,11 @@ test("headless bash result exposes actionable communication reports to the model
   assert.match(text, /approval-denied/);
 });
 
-for (const interruption of ["timeout", "abort"] as const) {
-  test(`bash preserves Pi's ${interruption} message and partial output, then accepts another command`, async t => {
+for (const { interruption, sandbox } of [
+  { interruption: "timeout", sandbox: true }, { interruption: "abort", sandbox: true },
+  { interruption: "abort", sandbox: false }
+] as const) {
+  test(`${sandbox ? "sandboxed" : "direct host"} bash preserves Pi's ${interruption} message and partial output, then accepts another command`, async t => {
     const base = await mkdtemp(join(tmpdir(), "pi-bash-interruption-"));
     const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = base;
@@ -222,22 +225,26 @@ for (const interruption of ["timeout", "abort"] as const) {
     });
     const forgotten: string[] = [];
     let observations = 0, approvals = 0;
+    const slow = `printf 'partial ghp_'; sleep 0.05; printf '${"A".repeat(36)} ready\n'; sleep 10`;
     const runtime: SandboxRuntime = {
       // Separate writes exercise whole-output redaction across chunk boundaries.
       // Use the real local shell backend, with no nested OS sandbox required.
-      wrap: async command => command === "slow fixture" ? `printf 'partial ghp_'; sleep 0.05; printf '${"A".repeat(36)} ready\\n'; sleep 10` : "printf recovered",
+      wrap: async command => command === "slow fixture" ? slow : "printf recovered",
       getViolationsForCommand: () => { observations++; return []; },
       forgetCommand: id => { forgotten.push(id); }
     };
     const initialize = t.mock.method(AnthropicSandboxRuntime, "initialize", async () => runtime as AnthropicSandboxRuntime);
     const tools = new Map<string, ToolDefinition>();
-    await selectiveSandboxExtension({ on: () => undefined, registerCommand: () => undefined,
+    const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
+    await selectiveSandboxExtension({ on: () => undefined,
+      registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => { commands.set(name, command); },
       registerTool: (tool: ToolDefinition) => { tools.set(tool.name, tool); }
     } as never);
-    const context = { cwd: process.cwd(), hasUI: true, ui: { select: async () => { approvals++; return "Deny"; } } } as never;
+    const context = { cwd: process.cwd(), hasUI: true, ui: { notify: () => {}, select: async () => { approvals++; return "Deny"; } } } as never;
+    if (!sandbox) await commands.get("selective-sandbox")!.handler("off", context);
     const controller = new AbortController();
     const updates: string[] = [];
-    const pending = tools.get("bash")!.execute("interrupted", { command: "slow fixture", timeout: interruption === "timeout" ? 0.5 : 5,
+    const pending = tools.get("bash")!.execute("interrupted", { command: sandbox ? "slow fixture" : slow, timeout: interruption === "timeout" ? 0.5 : 5,
       retryOnSandboxDenial: true }, controller.signal, update => {
       updates.push(JSON.stringify(update.content));
       if (interruption === "abort" && JSON.stringify(update.content).includes("ready")) controller.abort();
@@ -251,13 +258,13 @@ for (const interruption of ["timeout", "abort"] as const) {
       return true;
     });
     assert.doesNotMatch(updates.join(""), /ghp_A|Sandbox unavailable/);
-    assert.deepEqual(forgotten, ["interrupted"]);
+    assert.deepEqual(forgotten, sandbox ? ["interrupted"] : []);
     assert.equal(observations + approvals, 0);
-    const output = await tools.get("bash")!.execute("after-interruption", { command: "next fixture", timeout: 5 }, new AbortController().signal, () => {}, context);
+    const output = await tools.get("bash")!.execute("after-interruption", { command: sandbox ? "next fixture" : "printf recovered", timeout: 5 }, new AbortController().signal, () => {}, context);
     assert.match(JSON.stringify(output.content), /recovered/);
     assert.notEqual(output.isError, true);
-    assert.equal(initialize.mock.callCount(), 1);
-    assert.deepEqual(forgotten, ["interrupted", "after-interruption"]);
+    assert.equal(initialize.mock.callCount(), sandbox ? 1 : 0);
+    assert.deepEqual(forgotten, sandbox ? ["interrupted", "after-interruption"] : []);
   });
 }
 

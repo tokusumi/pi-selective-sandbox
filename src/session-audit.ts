@@ -1,3 +1,4 @@
+import { MAX_SANDBOX_RETRIES } from "./types.js";
 import type { ApprovalDiagnosticEvent } from "./approval-diagnostics.js";
 
 export const SESSION_AUDIT_TYPE = "pi-selective-sandbox:approval-audit:v1";
@@ -7,12 +8,13 @@ const token = /^[a-f0-9]{64}$/;
 const events = ["provider.start", "provider.skip", "provider.response", "lookup.start", "lookup", "grant.load", "coverage", "approval.selection", "persist", "selector.dispatch", "selector.open", "selector.render", "selector.response", "bridge.response", "attempt.denial", "retry", "attempt.result", "operation.end"];
 const enums: Record<string, readonly string[]> = {
   outcome: ["hit", "miss", "skipped", "success", "error", "selected", "dismissed", "aborted", "timeout", "unavailable", "deny", "allow"],
+  processOutcome: ["unknown", "not-started"],
   authority: ["resource", "host"], duration: ["once", "session", "project"], renderer: ["local", "parent", "bridge"],
   stage: ["scope", "duration", "action", "host-duration", "host-confirm", "native", "custom"], relation: ["first", "same", "new", "mixed"],
   reason: ["headless", "aborted", "covered", "limit", "policy", "widen", "host", "not-requested"], execution: ["sandbox", "host"],
   disposition: ["sandbox", "host", "denied", "sandbox-unavailable"],
 };
-const unavailableReasons = ["filesystem-write-scope-unavailable", "network-runtime-unsupported", "network-target-unavailable", "filesystem-read-unsupported", "no-additional-scope"];
+const unavailableReasons = ["filesystem-write-scope-unavailable", "network-runtime-unsupported", "network-target-unavailable", "filesystem-read-unsupported", "no-additional-scope", "sandbox-retry-limit"];
 const networkReasons = ["proxy-allowlist", "proxy-address-guard", "proxy-host-invalid", "unix-socket", "raw-socket", "unknown"];
 const networkFamilies = ["github", "github-actions", "go", "aws", "terraform", "other"];
 const kinds = ["filesystem.read", "filesystem.write", "network"];
@@ -21,7 +23,7 @@ const kinds = ["filesystem.read", "filesystem.write", "network"];
 export function sessionAuditEvent(input: ApprovalDiagnosticEvent): Record<string, unknown> | undefined {
   if (!input || typeof input !== "object" || input.version !== 1 || !events.includes(input.event) || ![input.originId, input.emitterId, input.operationId, input.requestId].every(id => typeof id === "string" && uuid.test(id))
     || !Number.isSafeInteger(input.sequence) || input.sequence <= 0 || !Number.isSafeInteger(input.time)
-    || !Number.isSafeInteger(input.attempt) || input.attempt < 0 || input.attempt > 16
+    || !Number.isSafeInteger(input.attempt) || input.attempt < 0 || input.attempt > MAX_SANDBOX_RETRIES + 1
     || !["parent", "child"].includes(input.actor) || !["bash", "native"].includes(input.tool)) return undefined;
   const result: Record<string, unknown> = { version: 1, event: input.event, originId: input.originId, emitterId: input.emitterId,
     operationId: input.operationId, requestId: input.requestId, sequence: input.sequence, time: input.time,

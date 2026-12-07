@@ -38,7 +38,8 @@ test("ProjectGrantStore persists only exact project capability/resource grants",
   const base = await mkdtemp(join(tmpdir(), "pi-project-store-"));
   const path = join(base, "state", "project-grants.json");
   const first = new ProjectGrantStore(path);
-  await first.grant("/project-a", [write("/outside/foo")]);
+  assert.deepEqual(await first.capabilities("constructor"), []);
+  await first.grant("/project-a", [write("/outside/foo"), write("/outside/foo")]);
   await first.grant("/project-a", [write("/outside/foo")]);
   assert.equal(await first.covers("/project-a", [write("/outside/foo")]), true);
   assert.equal(await first.covers("/project-b", [write("/outside/foo")]), false);

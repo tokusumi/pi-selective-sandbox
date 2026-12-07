@@ -14,7 +14,7 @@ Pi can need access beyond a project's normal writable area, but an ordinary comm
 
 ## How it works
 
-Normal `bash` commands run in the OS sandbox first. A nonzero exit plus a correlated sandbox denial does not prove that the denial caused the exit. By default an approval is offered where supported, or an existing approval is reused; an approved retry reruns the entire command. Set `retryOnSandboxDenial: false` when repetition is inappropriate. Native `write` and `edit` operations retain preflight resource boundaries before they read or mutate a target.
+A saved Host Grant that matches the command and working-directory scope starts it directly on the host. Other ordinary Bash commands start in the OS sandbox with applicable Capability Grants. A nonzero exit with a correlated sandbox denial can prompt for approval to repeat the whole command. Set `retryOnSandboxDenial: false` to return the sandbox result without a retry. Native `write` and `edit` check resource permissions before changing a target.
 
 The full behavioral and security contract is in [SPEC.md](SPEC.md).
 
@@ -23,7 +23,7 @@ The full behavioral and security contract is in [SPEC.md](SPEC.md).
 | Approval | Authority | Execution | Once | Session | Project |
 | --- | --- | --- | --- | --- | --- |
 | Sandbox widening | capability + resource | sandbox | ✓ | ✓ | ✓ |
-| Host replay | exact command identity | host | ✓ | ✓ | ✓ |
+| Host execution | exact command identity | host | ✓ | ✓ | ✓ |
 
 Approving a resource never approves leaving the sandbox.
 
@@ -32,7 +32,9 @@ Approving host execution never grants a resource capability.
 For `bash`:
 
 ```text
-sandbox
+Bash invocation
+   ├─ matching saved Host Grant → run once on host
+   └─ otherwise → sandbox with saved Capability Grants
    ↓
 nonzero exit + observed denial
    ├─ retryOnSandboxDenial: false → return original result + observation
@@ -44,11 +46,14 @@ nonzero exit + observed denial
                  → once / session / project
 ```
 
-Stored host-command grants do not bypass sandbox-first execution. Both default behavior and explicit `retryOnSandboxDenial: true` reuse eligible stored approvals after an observed denial.
+### Retry intent
 
-### Retry intent (compatibility change)
-
-`retryOnSandboxDenial` defaults to `true` in the registered bash tool. A nonzero exit with an observed denial can offer approval or reuse an existing grant, but does not establish causality. To return the original result without approval or replay when repetition would be inappropriate (for example a normal CI pending state), set `retryOnSandboxDenial: false`. Explicit `true` and an omitted flag both permit reuse of stored grants. Approval and replay repeat the entire command and can repeat side effects. See [the execution contract](SPEC.md#5-bash-execution-flow).
+`retryOnSandboxDenial` defaults to `true`. A correlated denial can prompt for
+explicit confirmation of the next attempt. Correlation alone cannot explain the
+command's exit. Use `false` to return the original sandbox result when repetition
+would be inappropriate, such as a normal CI pending state. Repeating the entire
+command can repeat earlier effects. The flag has no effect on an initial host
+execution authorized by a saved Host Grant. See [the execution contract](SPEC.md#5-bash-execution-flow).
 
 ### Resource approval UI
 
@@ -56,7 +61,7 @@ For a bash retry after a filesystem-write violation, the approval screen separat
 
 A directory selection allows writes beneath that directory, including unrelated siblings of the blocked target. Selecting `/` displays an explicit whole-filesystem warning. Existing configured and SDK deny rules still apply, even with a broad scope. Git metadata and directory-entry operations retain their required initial scopes, which can differ from the observed leaf; the screen shows both. Selecting a parent of shared Git metadata remains once-only.
 
-Use `Tab` / `Shift+Tab` to move between fields, arrow keys to select, and `Enter` to continue or confirm. `Esc` denies. The selected path is displayed in full below the candidate list. If several scopes are needed, each has its own ancestor selection. RPC clients use successive scope, duration, and confirmation selectors rather than a custom terminal screen. Headless execution denies requests without an eligible stored grant.
+Use `Tab` / `Shift+Tab` to move between fields, arrow keys to select, and `Enter` to continue or confirm. `Esc` denies. The selected path is displayed in full below the candidate list. If several scopes are needed, each has its own ancestor selection. RPC clients use successive scope, duration, and confirmation selectors rather than a custom terminal screen. Headless Bash returns the sandbox result when a retry requires confirmation. Saved grants still apply at initial execution.
 
 `Run outside sandbox…` opens a separate host-duration and exact-command confirmation. It does not approve the selected resource. For a new Git Project approval, the confirmation shows the canonical cwd relative to the worktree root. Reuse requires that same relative cwd in the main/linked worktrees; other directories and descendants are not approved. Execution stays in the caller's cwd. Relative paths, local scripts, configuration and repository content can change the command's effects across worktrees. Choose Once or Session if that broader trust is inappropriate. Both resource retry and host replay rerun the entire command and can repeat earlier side effects. Native `write` / `edit` retain their exact-target preflight approval UI; ancestor selection is for bash sandbox widening. Both screens explain this difference; the native screen names the canonical target and explains that no eligible exact grant matches.
 
@@ -447,7 +452,7 @@ Sandbox grant identity remains capability plus exact canonical resource. Host ap
 
 Project identity is the canonical Git base directory: normally the main worktree, or the metadata directory for bare repositories and `--separate-git-dir` layouts. Symlink aliases normalize to the same identity. Outside Git, it is the canonical startup cwd. New relative-cwd host grants require successful Git discovery at startup **and** fresh matching Git identity, canonical worktree root and canonical cwd at lookup/save time; cwd fallback is not Git proof. The coordinate is derived after resolving symlinks (`.` for the root). Bare repositories' linked worktrees support this matching; the bare directory itself and metadata-only directories have no worktree root, so new approvals there remain exact-cwd. Discovery ignores inherited `GIT_*` overrides without changing the command's execution environment. Another repo, separate clone, Git-outside cwd, failed discovery or a different relative cwd cannot reuse a relative-cwd host grant.
 
-**Execution cwd is never rewritten to the project base.** A fixed command such as `sh /trusted/fixed.sh` approved in `worktree-A/src` can replay from `worktree-B/src`, but not `worktree-A/tests`, `worktree-B/tests`, either worktree root or `src/child`. Root approval (`.`) likewise does not approve subdirectories. Trust extends only to corresponding directories across worktrees: relative paths, local executables/scripts, config and repository content can still differ and cause different host effects. Command text is not a content hash or an environment/argument wildcard. This is operation authority, not a containment boundary on paths the approved command itself accesses. Sandbox-first execution and an observed denial are still required; default and explicit retry both permit reuse. Resource grants remain separate.
+**Execution cwd is never rewritten to the project base.** A fixed command such as `sh /trusted/fixed.sh` approved in `worktree-A/src` can start on the host from `worktree-B/src`, but not `worktree-A/tests`, `worktree-B/tests`, either worktree root or `src/child`. Root approval (`.`) likewise does not approve subdirectories. Trust extends only to corresponding directories across worktrees: relative paths, local executables/scripts, config and repository content can still differ and cause different host effects. Command text is not a content hash or an environment/argument wildcard. This is operation authority, not a containment boundary on paths the approved command itself accesses. Matching saved Host Grants, including approvals from earlier versions, start on the host. Resource grants remain separate.
 
 **Compatibility:** v1 grants and v2 `exact-cwd` grants retain exact-cwd matching when carried into the v3 store; they are never automatically expanded. To share a coordinate across worktrees, explicitly approve Project after a miss in another worktree (or revoke and reapprove). The earlier overly broad v2 `git-project` grants are rejected and require fresh approval, not automatically converted using their historical cwd. New host writes use version 3 with explicit `exact-cwd` / `git-worktree-relative` scopes; the latter requires `relativeCwd`. Older extensions reject v3. Update/reload all writers before saving approvals: an old writer may overwrite v3 and lose approvals. Once/Session and the resource-store format are unchanged. Existing worktree-keyed project IDs are not migrated to the shared base; moving or cloning a repository does not inherit grants. See [SPEC.md §8–10](SPEC.md#8-hostcommandgrant) for storage, freshness and snapshot limits.
 

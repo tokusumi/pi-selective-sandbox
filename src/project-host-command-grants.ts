@@ -1,6 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
+import { publishProjectGrants, readProjectGrantFile } from "./project-grant-storage.js";
 import { isWorktreeRelativeCwd, resolveGitWorktreeCwd } from "./project-identity.js";
 import { commandIdentityKey } from "./session-host-command-grants.js";
 import type { CommandIdentity } from "./types.js";
@@ -79,42 +78,31 @@ export class ProjectHostCommandGrantStore {
   }
 
   /** Existing API retains exact-cwd authority. New wider authority is explicit. */
-  async grant(projectId: string, command: CommandIdentity): Promise<void> {
-    await this.add(projectId, { ...command, cwdScope: "exact-cwd" });
+  async grant(projectId: string, command: CommandIdentity, signal?: AbortSignal): Promise<void> {
+    await this.add(projectId, { ...command, cwdScope: "exact-cwd" }, signal);
   }
 
-  async grantGitProject(projectId: string, command: CommandIdentity, startupGitProjectId: string | undefined, relativeCwd: string): Promise<void> {
+  async grantGitProject(projectId: string, command: CommandIdentity, startupGitProjectId: string | undefined, relativeCwd: string, signal?: AbortSignal): Promise<void> {
     if (!isWorktreeRelativeCwd(relativeCwd) || await this.gitProjectCwd(projectId, command, startupGitProjectId) !== relativeCwd) {
       throw new Error("Git project and relative cwd could not be verified");
     }
-    await this.add(projectId, { ...command, cwdScope: "git-worktree-relative", relativeCwd });
+    await this.add(projectId, { ...command, cwdScope: "git-worktree-relative", relativeCwd }, signal);
   }
 
-  private async add(projectId: string, command: ProjectHostCommand): Promise<void> {
+  private async add(projectId: string, command: ProjectHostCommand, signal?: AbortSignal): Promise<void> {
     // Merge the latest snapshot, not a previous lookup. Overlapping writers
     // remain last-writer-wins; atomic replacement is not transaction isolation.
-    const store = await this.readLatest();
+    const store = await this.readLatest(true);
     const current = store.projects[projectId] ?? [];
     if (!current.some(entry => entry.cwdScope === command.cwdScope && entry.shellCommand === command.shellCommand
       && entry.executionMode === command.executionMode && (entry.cwdScope === "git-worktree-relative" && command.cwdScope === "git-worktree-relative"
         ? entry.relativeCwd === command.relativeCwd : entry.cwd === command.cwd))) current.push(command);
     store.projects[projectId] = current;
-    await this.writeAtomically(store);
+    await publishProjectGrants(this.storagePath, store, signal);
   }
 
-  private async readLatest(): Promise<StoredGrants> {
-    try { return parseStore(await readFile(this.storagePath, "utf8")); }
-    catch { return emptyStore(); }
-  }
-  private async writeAtomically(store: StoredGrants): Promise<void> {
-    const directory = dirname(this.storagePath);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await chmod(directory, 0o700).catch(() => undefined);
-    const temporary = join(directory, "." + basename(this.storagePath) + "." + randomUUID() + ".tmp");
-    await writeFile(temporary, JSON.stringify(store, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-    try {
-      await chmod(temporary, 0o600).catch(() => undefined);
-      await rename(temporary, this.storagePath);
-    } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+  private async readLatest(forUpdate = false): Promise<StoredGrants> {
+    const content = await readProjectGrantFile(this.storagePath, forUpdate);
+    return content === undefined ? emptyStore() : parseStore(content);
   }
 }

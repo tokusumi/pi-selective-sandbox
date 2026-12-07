@@ -9,7 +9,7 @@ this specification governs the intended behavior.
 - Sandbox by default. Escalate by exception.
 - Sandbox success never requires approval.
 - Ordinary command failure never implies escalation.
-- Sandbox unavailability never silently falls back to host execution.
+- Sandbox unavailability never grants host authority.
 - An approval grants only the authority described by its grant type and scope.
 - Platform-specific isolation properties must be documented and deterministic.
 
@@ -137,7 +137,7 @@ There are two deliberately separate authorities:
 | Grant | Authority | Permitted execution |
 | --- | --- | --- |
 | `SandboxCapabilityGrant` | capability and canonical resource | widened sandbox only |
-| `HostCommandGrant` | exact command + execution mode + explicit cwd scope (§8) | host replay only |
+| `HostCommandGrant` | exact command + execution mode + explicit cwd scope (§8) | host execution |
 
 `SandboxCapabilityGrant` never authorizes host execution.
 
@@ -168,37 +168,84 @@ See [the decision record](docs/native-grant-semantics.md).
 
 ## 5. Bash execution flow
 
-For ordinary bash commands:
+For ordinary bash commands with sandbox enforcement enabled:
 
-1. Resolve stored sandbox capability grants for the current session and project.
-2. Start the command in the sandbox with only the base policy plus those grants.
-3. If sandbox execution succeeds, return its result without approval.
-4. If it fails without a correlated sandbox violation, return that ordinary
-   sandbox result without approval.
-5. If `retryOnSandboxDenial: false` was explicitly supplied, return the original
-   result and observations without scope preparation, approval, or replay.
-6. Otherwise apply the capability policy and request approval when policy permits.
-   Both an omitted flag and explicit `true` permit reuse of eligible stored
-   approvals. Correlation does not prove causality; approval does not imply the
-   denial caused the exit.
-7. If any filesystem-write candidate intersects a configured deny root, do not
-   offer sandbox-capability approval: deny rules would make the retry
-   ineffective. The approval surface may offer exact-command host replay only.
-8. A sandbox-capability response retries in the sandbox with the approved,
-   canonical capability resource. If the retry exposes another blocked write,
-   request a separate approval for the newly observed resource and retry with
-   the accumulated grants. Stop when the command finishes, the failure has no
-   new candidate, approval is denied, or the retry limit is reached.
-9. A host-command response replays the exact command on the host.
+1. Validate the calling context and resolve the operation's switch snapshot,
+   including child binding validation where applicable.
+2. Resolve saved authority at invocation start. A matching Session or Project
+   Host Grant starts the exact command directly on the host without sandbox
+   runtime initialization and without a confirmation prompt. This applies to
+   existing grants as well as newly issued grants. Host execution uses the
+   caller's execution cwd and returns its result after a single attempt.
+3. Otherwise, start in the sandbox with the base policy and the initial
+   Session and Project Capability Grant snapshot. A successful attempt or a
+   nonzero exit without a correlated denial ends the invocation.
+4. If `retryOnSandboxDenial: false` was supplied, return the sandbox result
+   and observations without scope preparation, approval, or replay. An
+   omitted flag or `true` permits presenting an approval. The flag has no
+   effect on initial Host Grant matching.
+5. Apply the capability policy and check the available execution options. A
+   filesystem-write candidate intersecting a deny root suppresses sandbox
+   widening for that attempt. The approval surface may still offer exact
+   host replay.
+6. Require explicit confirmation before another attempt. A sandbox retry
+   runs the entire command with the approved capabilities added to the
+   invocation snapshot. Each eligible new denial requires confirmation for
+   the next retry. Allow at most 16 sandbox retries after the initial attempt.
+   An explicit host replay runs the entire command once and ends the
+   invocation.
 
-The replacement bash schema exposes optional boolean `retryOnSandboxDenial`,
-with a default of true. The lower-level
-executor accepts retry intent explicitly in the fourth argument to
-`execute(command, toolCallId, toolName, options)`; only literal true opts in.
-Intent is not remembered across invocations. Existing stored resource grants
-are still applied on the first attempt. No command-name, output-text or exit-code
-classifier is used; nonzero status is never rewritten to success. Every approved
-retry runs the entire command again and can repeat side effects.
+```mermaid
+flowchart TD
+    A["Validate context and resolve execution switches"] --> G{"Saved Host Grant matches?"}
+    G -->|Yes| H["Run once on host without sandbox initialization"]
+    G -->|No| B["Apply initial Capability Grant snapshot"]
+    H --> R["Return result to Pi"]
+    B --> C["Run in sandbox"]
+    C --> D{"Nonzero exit and correlated denial?"}
+    D -->|No| R
+    D -->|Yes| F{"Retry flag is false?"}
+    F -->|Yes| R
+    F -->|Omitted or true| P{"An approval option is eligible?"}
+    P -->|No| R
+    P -->|Yes| U{"User confirms the next attempt?"}
+    U -->|No or UI unavailable| R
+    U -->|Sandbox retry, up to 16| W["Apply approved capabilities"]
+    W --> C
+    U -->|Host replay| J["Run the entire command once on host"]
+    J --> R
+```
+
+Grants added by another invocation after the initial snapshot take effect on
+later invocations. The current invocation can add authority only through its
+own explicit approval. Sandbox denial correlation cannot determine why a
+command exited or whether it already caused effects. Both retry paths may
+repeat earlier effects. Command names, output text and exit codes supply no
+replay-safety classification.
+
+The replacement bash schema exposes optional boolean
+`retryOnSandboxDenial`, with a default of true. The lower-level executor
+accepts retry intent in the fourth argument to
+`execute(command, toolCallId, toolName, options)`. Only literal true opts in
+at that boundary. Intent is local to one invocation.
+
+### Grant publication and cancellation
+
+A Project approval must publish its grant successfully before a dependent
+attempt can start. If cancellation is observed before publication, stop the
+publication. If publication completes first, retain the grant and apply
+cancellation separately to the pending launch. Check cancellation immediately
+before launching each attempt, after asynchronous preparation. Cancellation
+or timeout after launch may stop the process while earlier effects remain.
+
+The runner and approval diagnostics distinguish confirmed non-start from
+an observed exit and a missing reliable process result. A missing result
+leaves the attempt's side effects unknown. Diagnostic attempt numbers
+distinguish each launch within a Tool Call, including host replay. Pi retains
+its existing Tool Result format. An interruption during output collection
+preserves any observed exit code in attempt diagnostics. Approval Audit and Session JSONL have no
+authority to launch or recover attempts. Process loss does not trigger
+automatic replay.
 
 ### Resource approval interaction
 
@@ -221,8 +268,8 @@ Only final `Allow and retry` confirmation grants access. Eligible durations are
 durations. Tab/Shift+Tab change uncovered fields, arrows select, Enter continues
 or confirms, and Escape denies. The TUI uses a terminal-height-bounded viewport;
 PageUp/PageDown scroll details without changing selections. Field navigation and
-terminal resizing bring the focused control into view. Cancellation or an aborted
-tool must not create a new approval. RPC uses built-in sequential scope, duration,
+terminal resizing bring the focused control into view. The publication and
+cancellation rules above apply to all Bash approval surfaces. RPC uses built-in sequential scope, duration,
 and confirmation selectors; standalone print/JSON modes must not acquire authority
 by lack of UI. A native child may use the explicitly registered parent approval
 bridge in section 18.
@@ -238,7 +285,8 @@ ineffective widening again. Storage identity matching remains exact.
 
 Host replay is a separate `Run outside sandbox…` action with its own duration
 and final exact-command confirmation, displaying command, canonical execution cwd,
-execution mode and cwd scope when available. New Git Project confirmations state
+execution mode and cwd scope when available. Session and Project confirmations
+explain that matching future invocations start directly on the host. New Git Project confirmations state
 that only the same canonical worktree-relative cwd in main/linked worktrees
 (including future sessions) is covered. The relative coordinate is displayed;
 other relative directories and descendants are not approved. Execution stays in
@@ -278,8 +326,8 @@ kind; for mixed denials the marker names the first kind, while the approval
 prompt discloses all observed targets). Approval then streams `<sandbox: approved widen retry>`,
 `<sandbox: approved host-replay>`, or `<sandbox: approval-denied>`. An approved
 attempt ends with `<sandbox: retry exit=N>` or `<sandbox: replay exit=N>`.
-The `approval-required` marker precedes provider lookup and is **not a UI count**.
-A stored grant can return without a selector, and a single request can invoke
+The `approval-required` marker precedes the provider request and is **not a UI count**.
+An initial Host Grant match uses no selector. A retry approval request can invoke
 multiple selectors. Default [session approval history](README.md#approval-history-recorded-by-default)
 uses non-model-facing CustomEntry records to separate provider calls, lookup
 outcomes, selector dispatch/invocation/render, responses, persistence, retry
@@ -325,6 +373,8 @@ records through opaque `originId`/`callId` values. Event types and correlation
 fields are defined in `src/approval-diagnostics.ts`; projection and limits are
 in `src/session-audit.ts`. These records are not model messages or grants.
 Manifests advertising `retry-intent` support per-invocation retry requests.
+New attempt records may include `processOutcome: "not-started" | "unknown"`
+when an exit code is unavailable.
 `retry / skipped / not-requested` means the provider was not called, not that
 approval was denied. Initial `grant.load` still runs. Process success/error does
 not classify CI state or establish that a denial caused the exit.
@@ -348,6 +398,9 @@ older than seven days at most once daily; it does not run while stopped.
 `scripts/summarize-approval-diagnostics.mjs` reads explicitly supplied session
 or private files and deduplicates emitter/sequence pairs. Selector dispatch,
 API invocation and custom rendering are distinct events, not additive UI counts.
+The `attemptResults` buckets distinguish a nonzero exit, a confirmed non-start,
+an unknown outcome, and an unclassified error. `hostFailures` counts observed
+nonzero host exits.
 Inspect `sessionFilesWithoutAudit`, `sessionTruncated`, `sessionWriteErrors`, and
 `sessionStatusGaps`; missing records are unknown, not evidence of no approvals.
 
@@ -583,9 +636,11 @@ execution mode
 
 The shell command must match exactly. The working directory must be
 canonicalized and describes actual execution, even when the Project grant's cwd
-scope matches by Git identity plus canonical worktree-relative cwd (§8). If cwd cannot be canonicalized, reusable host
-session/project approval is unavailable; a one-time host replay may still be
-offered after a violation.
+scope matches by Git identity plus canonical worktree-relative cwd (§8).
+When host authorization uses a canonical cwd, resolve the invocation cwd
+again before launch, require it to match, and launch in that canonical cwd.
+If cwd cannot be canonicalized at confirmation, only a one-time host replay
+may be offered after a violation.
 
 ## 10. Project identity
 
@@ -638,16 +693,19 @@ No mtime/size cache or file watcher is used.
   automatically, including after a transient failure.
 - Each lookup is a snapshot, not an authorization transaction. An already-started
   sandbox invocation (including its retries) retains its operation's capability
-  snapshot, and an already-authorized mutation or host replay is not cancelled
+  snapshot, and an already-authorized mutation or host execution is not cancelled
   retroactively. Revocation applies at subsequent lookup/operation boundaries.
-  Git membership checks are also snapshots, not transactional protection against
-  repository/symlink changes between validation and execution. Git-project host
+  Git membership checks are also snapshots. The pre-launch cwd check detects
+  changes to the canonical path, while filesystem contents and directory
+  identity may still change between validation and execution. Git-project host
   saves revalidate both membership and the confirmed relative cwd after
   confirmation, denying a failure or changed coordinate without silently
   downgrading the confirmed scope.
 - Each grant write rereads the file, merges into that snapshot, and atomically
   renames a private, uniquely named temporary file over the store. Sequential
-  additions from multiple processes are preserved. **Overlapping read/merge/write
+  additions from multiple processes are preserved. A read error other than
+  a missing file aborts the update and preserves the existing file.
+  **Overlapping read/merge/write
   operations are last-writer-wins, not serialized**: simultaneous additions can
   lose an entry and require approval again. Atomic rename prevents partial-file
   publication, not lost updates. A writer racing an external removal can restore
@@ -769,20 +827,11 @@ failures fall back to ordinary sandbox execution, not automatic host execution.
 
 - Sandbox success never prompts, and ordinary sandbox failure never replays on
   host.
-- A stored host grant still follows sandbox first:
-
-  ```text
-  try sandbox → success: done
-              → ordinary failure: done
-              → violation, explicit retry opt-out: original result + observation
-              → violation + retry enabled + matching host grant: host replay
-  ```
-
-- Stored host grants never skip directly to host before a sandbox attempt.
-  An explicit per-invocation retry opt-out prevents scope preparation, approval
-  lookup, and replay, even when a matching grant exists.
-- Resource grants authorize sandbox widening only; host grants authorize exact
-  host replay only.
+- A matching saved Host Grant authorizes a single initial host execution.
+  The sandbox retry flag governs only post-denial behavior.
+- A saved grant cannot authorize an automatic retry after a sandbox attempt.
+  Host replay requires separate exact-command confirmation. Resource grants
+  authorize sandbox capabilities. Host grants authorize exact host execution.
 - Canonical resources and canonical cwd are used for reusable grant matching;
   explicitly approved worktree-relative host scope uses verified canonical Git
   identity plus canonical worktree-relative cwd equality instead of absolute cwd

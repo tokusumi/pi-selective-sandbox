@@ -53,8 +53,8 @@ test("session grants stay in the requesting child session, not the parent or ano
   assert.equal(grants.covers("child-session", [cap]), true);
   assert.equal(grants.covers("parent", [cap]), false);
   assert.equal(grants.covers("other-child", [cap]), false);
-  assert.equal(await provider.request(request(cap)), "sandbox-allow-session");
-  assert.equal(prompts, 2);
+  assert.deepEqual(await provider.request(request(cap)), { decision: "sandbox-allow-session", capabilities: [cap] });
+  assert.equal(prompts, 4, "saved authority does not replace confirmation for a new retry");
 });
 
 test("parent denial, missing parent, timeout and malformed binding cannot grant authority", async t => {
