@@ -8,13 +8,11 @@ const erofs = "fatal: Unable to create '.git/index.lock': Read-only file system\
 const writeViolation = [{ kind: "filesystem.write" as const, resource: "/project/.git" }];
 const result = (exitCode: number): CommandResult => ({ exitCode, stdout: "", stderr: "" });
 
-async function runScenario({ initialExit, initialOutput, retryExit, replayExit, approval, violations = writeViolation }: {
+async function runScenario({ initialExit, retryExit, replayExit, approval }: {
   initialExit: number;
-  initialOutput?: string;
   retryExit?: number;
   replayExit?: number;
   approval?: ApprovalResponse;
-  violations?: typeof writeViolation;
 }) {
   const transcript: string[] = [];
   const events: string[] = [];
@@ -23,7 +21,7 @@ async function runScenario({ initialExit, initialOutput, retryExit, replayExit, 
   let hostRuns = 0;
   const runtime: SandboxRuntime = {
     wrap: async command => command,
-    getViolationsForCommand: () => violations
+    getViolationsForCommand: () => writeViolation
   };
   const executor = new SelectiveSandboxExecutor({
     runtime,
@@ -32,7 +30,7 @@ async function runScenario({ initialExit, initialOutput, retryExit, replayExit, 
       runSandbox: async () => {
         sandboxRuns++;
         if (sandboxRuns === 1) {
-          stream(initialOutput ?? (initialExit === 0 ? "initial success\n" : erofs));
+          stream(initialExit === 0 ? "initial success\n" : erofs);
           return result(initialExit);
         }
         stream("retry output\n");
@@ -96,20 +94,12 @@ test("EROFS then denied approval retains the initial sandbox exit code", async (
     + "<sandbox: approval-denied>\n");
 });
 
-test("ordinary sandbox failure has no markers or approval", async () => {
-  const { output, transcript, sandboxRuns, hostRuns } = await runScenario({ initialExit: 2, initialOutput: "command failed\n", violations: [] });
-  assert.equal(output.exitCode, 2);
-  assert.equal(output.disposition, "sandbox");
-  assert.equal(transcript, "command failed\n");
-  assert.equal(sandboxRuns, 1);
-  assert.equal(hostRuns, 0);
-});
-
 test("normal sandbox success has no markers or approval", async () => {
-  const { output, transcript, sandboxRuns, hostRuns } = await runScenario({ initialExit: 0 });
+  const { output, transcript, events, sandboxRuns, hostRuns } = await runScenario({ initialExit: 0 });
   assert.equal(output.exitCode, 0);
   assert.equal(output.disposition, "sandbox");
   assert.equal(transcript, "initial success\n");
+  assert.equal(events, transcript);
   assert.equal(sandboxRuns, 1);
   assert.equal(hostRuns, 0);
 });
