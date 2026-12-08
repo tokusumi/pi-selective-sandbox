@@ -174,3 +174,37 @@ controlled fixtures. They do not measure all OS or SDK regressions.
 
 This audit closes the baseline phase. The implementation candidates require
 separate evidence and review. Issue 49 remains open for that work.
+
+## Executor and transcript overlap follow-up
+
+Compared the ordinary-failure and success cases on main at `ceadc24`,
+after the native-child and sequential-effects follow-ups. Built once, copied
+`dist/` and the package manifest to a temporary directory, and linked the
+installed dependencies. Ran each suite independently using the same Node test
+runner and name filters. Each alteration below applied to a fresh copy of
+`dist/executor.js` and was discarded after the experiment.
+
+| Alteration | Executor cases before | Transcript cases before | Detection after consolidation |
+| --- | ---: | ---: | --- |
+| Observe violations even when the attempt exits zero | 1 failure | 1 failure | Transcript |
+| Skip violation observation for exit 126 | 1 failure | 0 failures | Executor |
+| Emit a status marker before returning a successful attempt | 0 failures | 1 failure | Transcript |
+| Emit a status marker on a nonzero exit without denials | 6 failures | 1 failure | Executor |
+| Return exit zero for a nonzero exit without denials | 6 failures | 1 failure | Executor |
+
+To reproduce, in the temporary copy make each change separately and run
+`node --test --test-isolation=none --test-name-pattern='<pattern>' <copied-test-file>`.
+For `executor.test.js`, use
+`ordinary failure stays unchanged|sandbox success is returned`. For
+`execution-transcript.test.js`, use
+`ordinary sandbox failure has no markers|normal sandbox success has no markers`.
+Repeat with the revised tests using the same filters.
+
+The unaltered control went from 9 to 7 passing cases. All five alterations
+still failed at least one retained case. Keep the executor's ordinary-failure
+matrix because it checks the output, observation and cleanup across exit
+codes. Keep the transcript success case because it checks streamed output,
+status markers and approval ordering, with separate assertions for sandbox
+and host launch counts. The actual registered Bash and OS tests stay in place.
+Production LOC and the 16 authority decisions are unchanged. This experiment
+supports removing two cases. It does not establish a suite runtime improvement.

@@ -122,16 +122,6 @@ test("trace observation reaches the existing host replay approval path", async (
   assert.equal(calls.host, 1);
 });
 
-test("sandbox success is returned without entering escalation", async () => {
-  const f = fixtures([{ kind: "filesystem.write", resource: "/reports/result.json" }]);
-  f.runner.runSandbox = async () => { f.calls.sandbox++; return result(0, "done"); };
-  const executor = new SelectiveSandboxExecutor({ runtime: f.runtime, runner: f.runner, approvals: f.approvals, policy: new CapabilityPolicy([]) });
-  const output = await executor.execute("git status", "call-success", "bash", { retryOnSandboxDenial: true });
-  assert.equal(output.disposition, "sandbox");
-  assert.equal(f.calls.approvals, 0);
-  assert.equal(f.calls.elevated, 0);
-});
-
 test("an attributed violation asks, warns about replay, then selectively escalates", async () => {
   const f = fixtures([{ kind: "filesystem.write", resource: "/reports/result.json" }]);
   let request: { replayWarning: boolean; sessionGrantEligible?: boolean; projectGrantEligible?: boolean; capabilities: readonly { resource: string }[]; toolCallId: string; inputDigest: string } | undefined;
